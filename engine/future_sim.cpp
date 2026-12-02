@@ -45,6 +45,7 @@ struct Listing {
     int active_override = -1;
     std::optional<Time> activity_since;
     bool ever_active = false;
+    std::optional<bool> opening_medical_inactivity;
     bool combined_only = false;
     Time credit_start = prepared_waiting_credit;
     std::optional<std::array<Time,2>> score_birthdays;
@@ -226,7 +227,17 @@ struct Schedule {
     int program_proxy_groups=1;
     bool program_proxy_by_rank=false;
     bool program_proxy_by_phase=false;
+    struct PhaseResponseAge {
+        double intercept;
+        struct Feature { double coefficient, median, missing; };
+        std::array<Feature,12> features;
+    };
+    std::optional<PhaseResponseAge> phase_response_age;
     bool remaining_phase_rates_as_recorded=false;
+    std::optional<std::array<double,4>> deep_first_difficulty_odds, deep_remaining_difficulty_odds;
+    std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
+    bool group_provisional_refusals=false;
+    bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
     std::optional<std::array<std::array<double,8>,remaining_kidney_rank_limits.size()>> remaining_kidney_odds;
     std::optional<std::array<std::array<double,2>,16>> recovery_damage;
@@ -317,6 +328,8 @@ struct Schedule {
     std::optional<ActivityRates> timed_activity_rates;
     std::optional<ActivityExitRates> activity_exit_rates;
     std::optional<std::array<MedicalExitRates,4>> medical_exit_rates;
+    std::optional<ActivityDurationRates> medical_death_duration_factors;
+    std::optional<ActivityDurationRates> inactive_death_duration_factors;
     std::optional<std::array<MedicalActivityRates,4>> medical_activity_rates;
     std::optional<TenureExitRates> tenure_exit_rates;
     std::optional<std::array<double,2>> registration_closure_rates;
@@ -622,8 +635,50 @@ struct Schedule {
         bool rank_proxy=std::filesystem::exists(path/"recorded_decisions_rank_proxy.tsv");
         bool phase_proxy=std::filesystem::exists(path/"recorded_decisions_phase_proxy.tsv");
         remaining_phase_rates_as_recorded=std::filesystem::exists(path/"remaining_phase_rates_as_recorded");
+        for (const auto& [file, odds]:{
+                std::pair{"deep_first_difficulty_odds.tsv",&deep_first_difficulty_odds},
+                std::pair{"deep_remaining_difficulty_odds.tsv",&deep_remaining_difficulty_odds}}) {
+            if (!std::filesystem::exists(path/file)) continue;
+            auto input=read(path,file);
+            std::array<double,4> values{};
+            if (!(input>>values[0]))
+                throw std::runtime_error(std::string("Invalid difficulty multiplier in ")+file);
+            if ((input>>std::ws).eof()) values.fill(values[0]);
+            else {
+                for (std::size_t group=1;group<values.size();++group)
+                    if (!(input>>values[group]))
+                        throw std::runtime_error(std::string("Expected one or four difficulty multipliers in ")+file);
+            }
+            if (!(input>>std::ws).eof() || std::ranges::any_of(values,
+                    [](double value){ return !std::isfinite(value) || value<=0 || value>1; }))
+                throw std::runtime_error(std::string("Invalid difficulty multipliers in ")+file);
+            *odds=values;
+        }
+        for (const auto& [file,cap]:{std::pair{"primary_refusal_cap.tsv",&primary_refusal_cap},
+                                     std::pair{"first_primary_refusal_cap.tsv",&first_primary_refusal_cap}}) {
+            if (!std::filesystem::exists(path/file)) continue;
+            auto input=read(path,file);
+            Time value;
+            if (!(input>>value) || value<=0 || value>hour || !(input>>std::ws).eof())
+                throw std::runtime_error(std::string("Invalid review delay in ")+file);
+            *cap=value;
+        }
+        group_provisional_refusals=std::filesystem::exists(path/"group_provisional_refusals");
+        rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
         if (remaining_phase_rates_as_recorded && !phase_proxy)
             throw std::runtime_error("Recorded remaining-kidney rates require the phase response fit");
+        if (std::filesystem::exists(path/"phase_response_age.tsv")) {
+            if (!phase_proxy) throw std::runtime_error("Phase response covariates require the phase response fit");
+            auto input=read(path,"phase_response_age.tsv");
+            auto& fit=phase_response_age.emplace();
+            if (!(input>>fit.intercept) || !std::isfinite(fit.intercept))
+                throw std::runtime_error("Invalid phase response intercept");
+            for (auto& [coefficient,median,missing]:fit.features)
+                if (!(input>>coefficient>>median>>missing) ||
+                    !std::isfinite(coefficient) || !std::isfinite(median) || !std::isfinite(missing))
+                    throw std::runtime_error("Invalid phase response feature");
+            if (!(input>>std::ws).eof()) throw std::runtime_error("Unexpected extra phase response coefficients");
+        }
         if (std::filesystem::exists(path/"remaining_program_relation.tsv")) {
             if (!phase_proxy) throw std::runtime_error("Remaining-kidney program context requires the phase response fit");
             auto input=read(path,"remaining_program_relation.tsv");
@@ -766,6 +821,33 @@ struct Schedule {
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra medical exit rates");
         }
+        if (std::filesystem::exists(path/"waitlist_medical_death_duration_factors.tsv")) {
+            if (!medical_exit_rates) throw std::runtime_error("Medical death duration needs medical exit rates");
+            auto input=read(path,"waitlist_medical_death_duration_factors.tsv");
+            for (auto& factor:medical_death_duration_factors.emplace()) {
+                if (!(input>>factor) || factor<0 || !std::isfinite(factor))
+                    throw std::runtime_error("Invalid medical death duration factor");
+                for (const auto& rates:*medical_exit_rates)
+                    if (!std::isfinite(factor*rates.while_medically_inactive[0]))
+                        throw std::runtime_error("Medical death rate exceeds the supported range");
+            }
+            std::string extra;
+            if (input>>extra) throw std::runtime_error("Unexpected extra medical death duration factors");
+        }
+        if (std::filesystem::exists(path/"waitlist_inactive_death_duration_factors.tsv")) {
+            if (!tenure_exit_rates) throw std::runtime_error("Inactive death duration needs tenure exit rates");
+            auto input=read(path,"waitlist_inactive_death_duration_factors.tsv");
+            for (auto& factor:inactive_death_duration_factors.emplace()) {
+                if (!(input>>factor) || factor<0 || !std::isfinite(factor))
+                    throw std::runtime_error("Invalid inactive death duration factor");
+                for (const auto& by_age:*tenure_exit_rates)
+                    for (const auto& rates:by_age[0])
+                        if (!std::isfinite(factor*rates[0]))
+                            throw std::runtime_error("Inactive death rate exceeds the supported range");
+            }
+            std::string extra;
+            if (input>>extra) throw std::runtime_error("Unexpected extra inactive death duration factors");
+        }
         if (std::filesystem::exists(path/"waitlist_medical_activity_rates.tsv")) {
             if (!timed_activity_rates || !medical_exit_rates)
                 throw std::runtime_error("Medical activity needs duration and medical exit rates");
@@ -905,6 +987,23 @@ struct Schedule {
                 return c.listed<=0 && c.active_override<0;
             })) throw std::runtime_error("Starting listing activity must be provided for each registration");
         }
+        if (std::filesystem::exists(path/"opening_inactivity_reason.tsv")) {
+            if (!medical_activity_rates)
+                throw std::runtime_error("Opening inactivity reasons require fitted medical activity rates");
+            auto reasons=read(path,"opening_inactivity_reason.tsv");
+            int row, medical;
+            while (reasons>>row) {
+                if (!(reasons>>medical) || row<0 || static_cast<std::size_t>(row)>=listings.size() ||
+                    (medical!=0 && medical!=1))
+                    throw std::runtime_error("Invalid opening inactivity reason");
+                auto& listing=listings[row];
+                if (listing.active_override!=0 || listing.combined_only || !listing.activity_since ||
+                    listing.opening_medical_inactivity)
+                    throw std::runtime_error("Opening inactivity reason requires one dated inactive kidney registration");
+                listing.opening_medical_inactivity=medical!=0;
+            }
+            if (!reasons.eof()) throw std::runtime_error("Malformed opening inactivity reasons");
+        }
         if (std::filesystem::exists(path/"opening_waiting_time_credit.tsv")) {
             auto source=read(path,"opening_waiting_time_credit.tsv");
             int row, qualified;
@@ -967,8 +1066,9 @@ struct Schedule {
             }
             if (!birthdays.eof()) throw std::runtime_error("Malformed pediatric scoring birthday table");
         }
-        if (forecast.active()) {
-            if (focal < 0) throw std::runtime_error("A forecast needs a focal patient");
+        if (forecast.active() && focal<0) throw std::runtime_error("A forecast needs a focal patient");
+        if (forecast.active() || std::filesystem::exists(path/"active_allocations.tsv") ||
+            std::filesystem::exists(path/"occupied_teams.tsv")) {
             int first_active = forecast.has_offer();
             if (std::filesystem::exists(path/"active_allocations.tsv")) {
                 auto file=read(path,"active_allocations.tsv");
@@ -992,7 +1092,6 @@ struct Schedule {
                 }
                 if (!file.eof()) throw std::runtime_error("Malformed occupied hospital review teams");
             }
-            int row, active;
             std::set<int> holding;
             for (int run=0;run<restored_count();++run) {
                 const auto& start=restored(run);
@@ -1035,12 +1134,15 @@ struct Schedule {
                     [&](int holder) { return primary_recipients.contains(holder); }))
                     throw std::runtime_error("A starting primary and hold from the same donor cannot go to one patient");
             }
+        }
+        if (forecast.active()) {
             if (forecast.has_offer()) {
                 const auto& current=listings[forecast.focal_listing];
                 if (current.person!=focal || current.active_override!=1)
                     throw std::runtime_error("The index offer must be for an active listing of the focal patient");
             }
             if (std::filesystem::exists(path/"planned_registrations.tsv")) {
+                int row, active;
                 std::set<int> incumbents;
                 for (const auto& listing:listings)
                     if (listing.listed<=0) incumbents.insert(listing.person);
@@ -1078,33 +1180,6 @@ struct Schedule {
                     waiting_credit_updates.push_back(update);
                 }
                 if (!source.eof()) throw std::runtime_error("Malformed waiting-time credit updates");
-            }
-            if (std::filesystem::exists(path/"registration_activity.tsv")) {
-                auto source=read(path,"registration_activity.tsv");
-                std::map<std::pair<std::string,int>,Time> end;
-                std::set<std::tuple<std::string,int,Time,int>> seen;
-                RegistrationActivity event{};
-                while (source>>event.scenario) {
-                    if (!(source>>event.listing>>event.second>>event.active) || !forecast.rules.contains(event.scenario) ||
-                        event.listing<0 || static_cast<std::size_t>(event.listing)>=listings.size() ||
-                        event.second<=0 || (event.active>=0 && event.second>horizon) || event.second<listings[event.listing].listed ||
-                        event.active< -1 || event.active>2 ||
-                        !seen.emplace(event.scenario,event.listing,event.second,event.active<0 ? -1 : 0).second)
-                        throw std::runtime_error("Invalid documented kidney registration activity");
-                    if (listings[event.listing].listed>0 && (!planned_registrations.contains(event.listing) ||
-                        !planned_registrations.at(event.listing).contains(event.scenario)))
-                        throw std::runtime_error("Documented activity needs a registration in this scenario");
-                    if (event.active<0 && (event.second<=listings[event.listing].listed ||
-                        !end.emplace(std::pair{event.scenario,event.listing},event.second).second))
-                        throw std::runtime_error("A documented activity interval needs one end after listing");
-                    registration_activity.push_back(event);
-                }
-                if (!source.eof()) throw std::runtime_error("Malformed documented registration activity");
-                for (const auto& row:registration_activity) {
-                    const auto until=end.find({row.scenario,row.listing});
-                    if (until==end.end() || (row.second>=until->second && row.active>=0))
-                        throw std::runtime_error("A documented activity change must precede its coverage end");
-                }
             }
             if (std::filesystem::exists(path/"waiting_time_transfers.tsv")) {
                 auto source=read(path,"waiting_time_transfers.tsv");
@@ -1178,6 +1253,34 @@ struct Schedule {
                     candidate_profile_updates.push_back(update);
                 }
                 if (!source.eof()) throw std::runtime_error("Malformed candidate profile updates");
+            }
+        }
+        if (std::filesystem::exists(path/"registration_activity.tsv")) {
+            auto source=read(path,"registration_activity.tsv");
+            std::map<std::pair<std::string,int>,Time> end;
+            std::set<std::tuple<std::string,int,Time,int>> seen;
+            RegistrationActivity event{};
+            while (source>>event.scenario) {
+                if (!(source>>event.listing>>event.second>>event.active) ||
+                    (forecast.active() && !forecast.rules.contains(event.scenario)) ||
+                    event.listing<0 || static_cast<std::size_t>(event.listing)>=listings.size() ||
+                    event.second<=0 || (event.active>=0 && event.second>horizon) || event.second<listings[event.listing].listed ||
+                    event.active< -1 || event.active>2 ||
+                    !seen.emplace(event.scenario,event.listing,event.second,event.active<0 ? -1 : 0).second)
+                    throw std::runtime_error("Invalid documented kidney registration activity");
+                if (listings[event.listing].listed>0 && (!planned_registrations.contains(event.listing) ||
+                    !planned_registrations.at(event.listing).contains(event.scenario)))
+                    throw std::runtime_error("Documented activity needs a registration in this scenario");
+                if (event.active<0 && (event.second<=listings[event.listing].listed ||
+                    !end.emplace(std::pair{event.scenario,event.listing},event.second).second))
+                    throw std::runtime_error("A documented activity interval needs one end after listing");
+                registration_activity.push_back(event);
+            }
+            if (!source.eof()) throw std::runtime_error("Malformed documented registration activity");
+            for (const auto& row:registration_activity) {
+                const auto until=end.find({row.scenario,row.listing});
+                if (until==end.end() || (row.second>=until->second && row.active>=0))
+                    throw std::runtime_error("A documented activity change must precede its coverage end");
             }
         }
         if (std::filesystem::exists(path/"candidate_cpra_updates.tsv")) {
@@ -2104,7 +2207,7 @@ struct RegistrationState {
     int switches = 0, active_position = -1, replaced_profile = -1;
     int kidney_primary_reviews = 0;
     std::optional<Time> activity_since;
-    std::optional<bool> sampled_medical_inactivity;
+    std::optional<bool> inactivity_reason;
     Time credit_start = prepared_waiting_credit;
     Time listed_at = 0;
     Time urgency_accrued = 0, urgency_since = -1;
@@ -2133,7 +2236,9 @@ struct ActivityExitClock {
     Exit next_cause = Exit::waiting;
     std::array<double,3> demand{};
     bool medically_inactive = false;
+    std::optional<Time> medical_since, inactive_since;
     bool has_medical_inactivity() const { return medically_inactive || medical_registrations>0; }
+    bool in_medical_exit_state() const { return active_registrations==0 && has_medical_inactivity(); }
 };
 struct Contact {
     int center;
@@ -2149,6 +2254,8 @@ struct PrimaryOffer {
     std::optional<std::uint64_t> deadline_order;
     int outcome_group = -1;
     double response_odds = 1.;
+    std::optional<double> difficulty_odds;
+    bool accelerated_refusal = false;
 };
 enum class PrimaryOutcome { program_refused, patient_declined, program_deadline, patient_deadline,
                             candidate_unavailable, allocation_ended_before_contact, allocation_ended_after_contact,
@@ -2283,6 +2390,7 @@ struct Allocation : AllocationCounts {
     int out_of_sequence_target = -1, out_of_sequence_attempts = 0;
     bool out_of_sequence_review_pending = false;
     std::array<int,static_cast<std::size_t>(RankReach::count)> highest_stage_rank{};
+    std::array<int,static_cast<std::size_t>(RankReach::count)> highest_window_stage_rank{};
     Time original_kidney_match_at = -1;
     int kidney_match_starts = 0;
     std::array<int,2> notice_count{}, deepest_notice{};
@@ -2359,6 +2467,7 @@ struct Output {
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
+    int rank_reach_calendar_days = 0;
     std::ofstream notice_progress, placed_notice_order;
     std::ofstream out_of_sequence_consideration;
     std::ofstream recovery_damage, rescue_donors;
@@ -2370,11 +2479,13 @@ struct Output {
                     bool trace_profile_updates=false,bool staged_transplant_clock=false,bool trace_liver_followup=false,
                     bool trace_generated_qualification=false,bool trace_entrant_access=false,bool trace_kidney_returns=false,
                     bool trace_waiting_transfers=false,bool trace_registration_activity=false,bool trace_medical_exits=false,
-                    bool trace_entrant_people=false,bool trace_rank_reach=false)
-        : donors(folder/"donors.csv"), daily(folder/"waitlist.csv"), transplants(folder/"transplants.csv"),
-          focal(folder/"focal.csv"), events(folder/"focal_events.csv") {
-        if (!donors || !daily || !transplants || !focal || !events)
-            throw std::runtime_error("Could not open output tables");
+                    bool trace_entrant_people=false,bool trace_rank_reach=false,int rank_reach_days=0)
+        : directory(folder) {
+        open(donors,"donors.csv");
+        open(daily,"waitlist.csv");
+        open(transplants,"transplants.csv");
+        open(focal,"focal.csv");
+        open(events,"focal_events.csv");
         donors << "scenario,donor,arrival,clamp,info_ready,kdpi,recovered,transplanted,expired,in_progress,"
                   "dcd,difficult_kidneys,ranked,ranked_new_registrations,rank_hash,candidate_notifications,program_notices,"
                   "distinct_programs,range_actions,range_rows,primary_calls,patient_calls,initial_timeouts,"
@@ -2402,8 +2513,7 @@ struct Output {
                  "registrations_closed_while_still_listed";
         if (trace_kidney_returns) {
             daily << ",returning_people";
-            kidney_returns.open(folder/"kidney_returns.csv");
-            if (!kidney_returns) throw std::runtime_error("Could not open kidney waiting-list return trace");
+            open(kidney_returns,"kidney_returns.csv");
             kidney_returns << "scenario,second,person,prior_listing,listing,event,qualified_second,epts_percentile,source\n";
         }
         if (trace_medical_exits) daily << ",medically_too_sick_exits";
@@ -2420,16 +2530,13 @@ struct Output {
             const int precision=std::numeric_limits<double>::max_digits10;
             donors << std::setprecision(precision);
             transplants << std::setprecision(precision);
-            forecast_offers.open(folder/"forecast_offers.csv");
-            focal_status.open(folder/"focal_status.csv");
-            planned_registrations.open(folder/"forecast_planned_registrations.csv");
-            focal_closures.open(folder/"forecast_registration_closures.csv");
-            kidney_progress.open(folder/"forecast_kidney_progress.csv");
-            first_primary.open(folder/"forecast_first_primary.csv");
-            primary_outcomes.open(folder/"forecast_primary_outcomes.csv");
-            if (!forecast_offers || !focal_status || !planned_registrations || !focal_closures ||
-                !kidney_progress || !first_primary || !primary_outcomes)
-                throw std::runtime_error("Could not open forecast outputs");
+            open(forecast_offers,"forecast_offers.csv");
+            open(focal_status,"focal_status.csv");
+            open(planned_registrations,"forecast_planned_registrations.csv");
+            open(focal_closures,"forecast_registration_closures.csv");
+            open(kidney_progress,"forecast_kidney_progress.csv");
+            open(first_primary,"forecast_first_primary.csv");
+            open(primary_outcomes,"forecast_primary_outcomes.csv");
             forecast_offers << std::setprecision(precision);
             forecast_offers << "scenario,time,donor,side,listing,center,rank,kdpi,dcd,donor_age_months,distance_nm,deadline,allocation_route\n";
             focal_status << "scenario,time,active,exit,held\n";
@@ -2442,61 +2549,74 @@ struct Output {
             primary_outcomes << ",pending_program_review,pending_patient_reply\n";
         }
         if (trace_credit_updates) {
-            credit_updates.open(folder/"forecast_waiting_time_credit.csv");
-            if (!credit_updates) throw std::runtime_error("Could not open waiting-time credit trace");
+            open(credit_updates,"forecast_waiting_time_credit.csv");
             credit_updates << "scenario,profile,second,qualified_second,applied\n";
         }
         if (trace_dialysis_starts) {
-            dialysis_starts.open(folder/"generated_dialysis_events.csv");
-            if (!dialysis_starts) throw std::runtime_error("Could not open generated dialysis start trace");
+            open(dialysis_starts,"generated_dialysis_events.csv");
             dialysis_starts << "scenario,person,second,still_listed\n";
         }
         if (trace_generated_qualification) {
-            generated_qualification.open(folder/"generated_waiting_qualification.csv");
-            if (!generated_qualification) throw std::runtime_error("Could not open generated waiting-time qualification trace");
+            open(generated_qualification,"generated_waiting_qualification.csv");
             generated_qualification << "scenario,registration,second,still_listed\n";
         }
         if (trace_profile_updates) {
-            profile_updates.open(folder/"forecast_candidate_profile_updates.csv");
-            if (!profile_updates) throw std::runtime_error("Could not open candidate profile update trace");
+            open(profile_updates,"forecast_candidate_profile_updates.csv");
             profile_updates << "scenario,profile,replacement,second,applied,closed_entries,released_holds\n";
         }
         if (trace_waiting_transfers) {
-            waiting_transfers.open(folder/"forecast_waiting_time_transfers.csv");
-            if (!waiting_transfers) throw std::runtime_error("Could not open waiting-time transfer trace");
+            open(waiting_transfers,"forecast_waiting_time_transfers.csv");
             waiting_transfers << "scenario,earlier_profile,new_profile,second,applied,earlier_closed,earlier_credit_from,new_credit_from,safety_net\n";
         }
         if (trace_registration_activity) {
-            registration_activity.open(folder/"forecast_registration_activity.csv");
-            if (!registration_activity) throw std::runtime_error("Could not open documented registration activity trace");
+            open(registration_activity,"forecast_registration_activity.csv");
             registration_activity << "scenario,profile,second,active,applied,primary_reviews_closed,held_kidney_released\n";
         }
         if (trace_liver_followup) {
-            liver_followup.open(folder/"liver_followup.csv");
-            if (!liver_followup) throw std::runtime_error("Could not open liver transplant follow-up trace");
+            open(liver_followup,"liver_followup.csv");
             liver_followup << "scenario,second,listing,event\n";
         }
         if (trace_entrant_access || trace_entrant_people) {
-            entrant_access.open(folder/"entrant_access.csv");
-            entrant_rank_coverage.open(folder/"entrant_rank_coverage.csv");
-            if (!entrant_access || !entrant_rank_coverage) throw std::runtime_error("Could not open entrant access trace");
+            open(entrant_access,"entrant_access.csv");
+            open(entrant_rank_coverage,"entrant_rank_coverage.csv");
             entrant_access << "scenario,new_people,initially_active,ranked,ranked_top_100,noticed,primary,patient_called,"
                               "accepted,transplanted_on_original_list\n";
             entrant_rank_coverage << "scenario,band,rank_entries,noticed_entries\n";
         }
         if (trace_entrant_people) {
-            entrant_person_access.open(folder/"entrant_person_access.csv");
-            if (!entrant_person_access) throw std::runtime_error("Could not open entrant person access trace");
+            open(entrant_person_access,"entrant_person_access.csv");
             entrant_person_access << "scenario,person,initially_active,ranked,ranked_top_100,noticed,primary,patient_called,"
                                      "accepted,transplanted_on_original_list\n";
         }
         if (trace_rank_reach) {
-            rank_reach.open(folder/"rank_reach.csv");
-            if (!rank_reach) throw std::runtime_error("Could not open kidney rank reach trace");
+            rank_reach_calendar_days=rank_reach_days;
+            open(rank_reach,"rank_reach.csv");
             rank_reach << "scenario,donor,ranked,noticed_rank,interested_rank,primary_rank,patient_rank,"
-                          "accepted_rank,transplanted_rank,original_match_at,kidney_match_starts\n";
+                          "accepted_rank,transplanted_rank,original_match_at,kidney_match_starts";
+            if (rank_reach_calendar_days)
+                rank_reach << ",window_noticed_rank,window_interested_rank,window_primary_rank,window_patient_rank,"
+                              "window_accepted_rank,window_transplanted_rank";
+            rank_reach << '\n';
         }
     }
+
+    void open(std::ofstream& stream,const char* name) {
+        auto path=directory/name;
+        stream.open(path);
+        if (!stream) throw std::runtime_error("Could not open output file "+path.string());
+        files.emplace_back(&stream,std::move(path));
+    }
+
+    void finish() {
+        for (const auto& [stream,path]:files) {
+            stream->close();
+            if (!*stream) throw std::runtime_error("Could not finish writing output file "+path.string());
+        }
+    }
+
+private:
+    Path directory;
+    std::vector<std::pair<std::ofstream*,Path>> files;
 };
 
 class Market {
@@ -2588,7 +2708,7 @@ public:
                 }
             }
         }
-        if (focal_rule) add(0,Kind::restore_market,0);
+        if (focal_rule || schedule.restored_count() || !schedule.occupied_teams.empty()) add(0,Kind::restore_market,0);
         if (focal_rule && focal_rule->inactive_start_day) {
             add(focal_rule->inactive_start_day*day,Kind::focal_inactivity,focal_person,1);
             add(focal_rule->inactive_end_day*day,Kind::focal_inactivity,focal_person,0);
@@ -2999,9 +3119,26 @@ private:
     }
 
     template<class Visit>
+    bool visit_death_duration(Time start,Time end,const std::array<double,3>& base,std::optional<Time> since,
+                              const std::optional<ActivityDurationRates>& factors,Visit& visit) const {
+        if (!factors || !since) return visit(start,end-start,base);
+        auto rates=base;
+        for (std::size_t band=0;band<factors->size() && start<end;++band) {
+            const Time stop=band<activity_duration_edges.size()
+                ? std::min(end,*since+activity_duration_edges[band]) : end;
+            if (stop<=start) continue;
+            rates[0]=base[0]*(*factors)[band];
+            if (!visit(start,stop-start,rates)) return false;
+            start=stop;
+        }
+        return true;
+    }
+
+    template<class Visit>
     void exit_rate_spans(const ActivityExitClock& clock,bool active,Time start,Time end,Visit visit) const {
         if (clock.has_medical_inactivity() && !active) {
-            visit(start,end-start,(*schedule.medical_exit_rates)[clock.age_band].while_medically_inactive);
+            visit_death_duration(start,end,(*schedule.medical_exit_rates)[clock.age_band].while_medically_inactive,
+                                 clock.medical_since,schedule.medical_death_duration_factors,visit);
             return;
         }
         if (!schedule.tenure_exit_rates) {
@@ -3012,7 +3149,10 @@ private:
         for (std::size_t span=0;span<spans.size() && start<end;++span) {
             Time stop=span<exit_tenure_edges.size() ? std::min(end,clock.first_listed+exit_tenure_edges[span]) : end;
             if (stop<=start) continue;
-            if (!visit(start,stop-start,spans[span])) return;
+            if (active || !schedule.inactive_death_duration_factors) {
+                if (!visit(start,stop-start,spans[span])) return;
+            } else if (!visit_death_duration(start,stop,spans[span],clock.inactive_since,
+                                             schedule.inactive_death_duration_factors,visit)) return;
             start=stop;
         }
     }
@@ -3059,30 +3199,70 @@ private:
         if (was_active==(clock.active_registrations>0) || !people[index].started || people[index].exit!=Exit::waiting)
             return;
         accrue_exit_exposure(clock,was_active);
+        if (schedule.inactive_death_duration_factors) {
+            if (clock.active_registrations>0) clock.inactive_since.reset();
+            else clock.inactive_since=now;
+        }
+        update_medical_exit_spell(clock,!was_active && clock.has_medical_inactivity());
         schedule_activity_exit(index);
+    }
+
+    void update_medical_exit_spell(ActivityExitClock& clock,bool was_medical) {
+        if (!schedule.medical_death_duration_factors) return;
+        if (!clock.in_medical_exit_state()) clock.medical_since.reset();
+        else if (!was_medical) clock.medical_since=now;
     }
 
     void update_medical_inactivity(int index,bool medical) {
         auto& clock=exit_clocks[index];
+        const bool was_medical=clock.in_medical_exit_state();
         accrue_exit_exposure(clock,clock.active_registrations>0);
         clock.medically_inactive=medical;
+        update_medical_exit_spell(clock,was_medical);
         schedule_activity_exit(index);
     }
 
-    void set_sampled_inactivity(int listing,std::optional<bool> medical,const char* event) {
+    void set_inactivity_reason(int listing,std::optional<bool> medical,const char* event) {
         auto& registration=registrations[listing];
-        const bool was_medical=registration.sampled_medical_inactivity.value_or(false);
-        registration.sampled_medical_inactivity=medical;
+        const bool was_medical=registration.inactivity_reason.value_or(false);
+        registration.inactivity_reason=medical;
         const bool is_medical=medical.value_or(false);
         if (was_medical==is_medical) return;
         const int owner=person(listing);
         auto& clock=exit_clocks[owner];
-        const bool change_exit_rate=clock.active_registrations==0 && !clock.medically_inactive &&
+        const bool change_exit_rate=people[owner].started && clock.active_registrations==0 && !clock.medically_inactive &&
             clock.medical_registrations==static_cast<int>(was_medical) && people[owner].exit==Exit::waiting;
         if (change_exit_rate) accrue_exit_exposure(clock,false);
         clock.medical_registrations+=is_medical ? 1 : -1;
-        if (change_exit_rate) schedule_activity_exit(owner);
+        if (change_exit_rate) {
+            update_medical_exit_spell(clock,was_medical);
+            schedule_activity_exit(owner);
+        }
         out.medical_activity << policy.name << ',' << owner << ',' << listing << ',' << now << ',' << event << '\n';
+    }
+
+    void set_opening_exit_spell_durations(int owner) {
+        if (now!=0 || (!schedule.medical_death_duration_factors && !schedule.inactive_death_duration_factors)) return;
+        auto& clock=exit_clocks[owner];
+        if (clock.active_registrations>0) return;
+        const bool medical=schedule.medical_death_duration_factors && clock.in_medical_exit_state() && !clock.medically_inactive;
+        if (!medical && !schedule.inactive_death_duration_factors) return;
+        // Opening histories describe the current registrations. Joint inactivity
+        // is documented from the latest start of those ongoing inactive spells.
+        std::optional<Time> since;
+        for (int row:people[owner].registrations) {
+            const auto activity_since=registrations[row].activity_since;
+            if (!activity_since) {
+                since.reset();
+                break;
+            }
+            since=std::max(since.value_or(*activity_since),*activity_since);
+        }
+        const bool change_medical=medical && clock.medical_since!=since;
+        const bool change_inactive=schedule.inactive_death_duration_factors && clock.inactive_since!=since;
+        if (change_medical) clock.medical_since=since;
+        if (change_inactive) clock.inactive_since=since;
+        if (change_medical || change_inactive) schedule_activity_exit(owner);
     }
 
     void enter_linked_heart(int heart) {
@@ -3129,6 +3309,8 @@ private:
         r.activity_since=entry.activity_since;
         if (listed_at>=0 && !r.activity_since) r.activity_since=now;
         r.ever_active=entry.ever_active || r.active_without_pause;
+        if (!returning && entry.opening_medical_inactivity)
+            set_inactivity_reason(index,entry.opening_medical_inactivity,"opening_medical_inactivity");
         ++listed;
         if (!schedule.conditional_kidney_listings.empty() && schedule.conditional_kidney_listings.contains(index)) {
             const bool enters_market=!p.started && std::ranges::all_of(followup_listings_by_person[owner],
@@ -3159,6 +3341,7 @@ private:
                 clock.opened=clock.updated=now;
                 clock.first_listed=listed_at;
                 clock.age_band=age_band;
+                if (schedule.inactive_death_duration_factors && clock.active_registrations==0) clock.inactive_since=now;
                 for (int k=0;k<3;++k) clock.demand[k]=-std::log1p(-draw(key(owner,p.kidney_reentries,k+30)));
                 schedule_activity_exit(owner);
             }
@@ -3172,6 +3355,7 @@ private:
                 schedule_activity_exit(owner);
             }
         }
+        set_opening_exit_spell_durations(owner);
         schedule_status(index);
         if (!closure_clocks.empty()) {
             auto& clock=closure_clocks[index];
@@ -3431,8 +3615,8 @@ private:
         if (schedule.timed_activity_rates && r.activity_since) {
             auto kind=r.active_without_pause ? ActivityChange::inactivation : r.ever_active ? ActivityChange::reactivation :
                 ActivityChange::first_activation;
-            const auto& rates=kind==ActivityChange::reactivation && r.sampled_medical_inactivity
-                ? (*schedule.medical_activity_rates)[age].reactivation[*r.sampled_medical_inactivity]
+            const auto& rates=kind==ActivityChange::reactivation && r.inactivity_reason
+                ? (*schedule.medical_activity_rates)[age].reactivation[*r.inactivity_reason]
                 : (*schedule.timed_activity_rates)[age][static_cast<int>(kind)];
             Time elapsed=now-std::max(*r.activity_since,now-activity_duration_edges.back());
             wait=timed_activity_wait(rates,elapsed,random);
@@ -3469,7 +3653,7 @@ private:
         change_registration_activity(i,activating);
         if (!activating && schedule.medical_activity_rates) {
             const auto share=(*schedule.medical_activity_rates)[registration_age_band(i)].inactivation_share;
-            set_sampled_inactivity(i,draw(key(i,r.switches,4213))<share,"entered_medical_inactivity");
+            set_inactivity_reason(i,draw(key(i,r.switches,4213))<share,"entered_medical_inactivity");
         }
         if (!urgency_versions.empty() && eligible_for_generated_urgency(i) &&
             urgency_qualification(i)<=now &&
@@ -3485,8 +3669,8 @@ private:
         r.combined_only=status==2;
         bool previous=r.active;
         set_active(i,r.active_without_pause && !(focal_paused && is_focal(i)));
-        if (r.sampled_medical_inactivity)
-            set_sampled_inactivity(i,std::nullopt,status==1 ? "returned_to_active" : "registration_status_changed");
+        if (r.inactivity_reason)
+            set_inactivity_reason(i,std::nullopt,status==1 ? "returned_to_active" : "registration_status_changed");
         r.activity_since=now;
         r.ever_active=r.ever_active || r.active_without_pause;
         if (r.active!=previous) {
@@ -3562,8 +3746,8 @@ private:
         if (!schedule.waiting_time_transfers.empty()) transfer_source_removals.emplace(index,now);
         registration.listed=false;
         set_active(index,false);
-        if (registration.sampled_medical_inactivity)
-            set_sampled_inactivity(index,std::nullopt,"registration_closed");
+        if (registration.inactivity_reason)
+            set_inactivity_reason(index,std::nullopt,"registration_closed");
         --listed;
         ++registration_closures;
         if (!closure_clocks.empty())
@@ -3658,8 +3842,8 @@ private:
             listed-=registrations[i].listed;
             set_active(i,false);
             registrations[i].listed=false;
-            if (registrations[i].sampled_medical_inactivity)
-                set_sampled_inactivity(i,std::nullopt,"left_waitlist");
+            if (registrations[i].inactivity_reason)
+                set_inactivity_reason(i,std::nullopt,"left_waitlist");
             close_unavailable_primaries(i,"patient_unavailable");
         }
         if (index==focal_person) save_focal_status();
@@ -4481,10 +4665,20 @@ private:
         return combined_compatible(organ,donor(index),data.candidates[profile],combined_antigens(index,profile));
     }
 
+    static bool heart_kidney_priority(const HeartStatusPeriod& status,double distance) {
+        return distance<=500 && (status.status>=7 || (status.status<=5 && status.renal_eligibility_confirmed));
+    }
+
     bool can_offer_heart_kidney(int index,const HeartRegistration& entry,const HeartStatusPeriod& status,
                                 double distance,int side) const {
-        return distance<=500 && (status.status>=7 || (status.status<=5 && status.renal_eligibility_confirmed)) &&
+        return heart_kidney_priority(status,distance) &&
             can_offer_companion_kidney(index,CompanionOrgan::heart,entry.kidney_listing,side);
+    }
+
+    static bool liver_kidney_priority(const LiverRegistration& entry,const LiverStatusPeriod& period,
+                                      double distance,bool discretionary) {
+        return liver_allocation::mandatory_kidney(entry,period,distance) ||
+            (discretionary && period.renal_eligibility_confirmed);
     }
 
     double lung_score(const LungRegistration& entry,const LungStatusPeriod& period,double distance) const {
@@ -4710,9 +4904,8 @@ private:
                                                 offer.liver_remainder)!=offer.priority)
                 return std::nullopt;
             const int last_mandatory=offer.liver_remainder ? run.split_liver->last_mandatory_rank : run.last_mandatory_liver_rank;
-            const bool optional=offer.continue_combined && period->renal_eligibility_confirmed &&
-                offer.match_rank>=last_mandatory;
-            return LiveCompanionChoice{(liver_allocation::mandatory_kidney(entry,*period,distance) || optional) &&
+            const bool discretionary=offer.continue_combined && offer.match_rank>=last_mandatory;
+            return LiveCompanionChoice{liver_kidney_priority(entry,*period,distance,discretionary) &&
                 can_offer_companion_kidney(index,CompanionOrgan::liver,entry.kidney_listing,side)};
         }
         const auto& entry=schedule.lung_registrations[position];
@@ -5037,20 +5230,39 @@ private:
             plan->second.primary_profile==live_companion_profile(offer);
     }
 
+    bool can_later_companion_offer_use_kidney(int index,const CombinedOffer& offer) const {
+        const auto& run=allocations[index];
+        if (!offer.liver_remainder && (run.combined_organs_committed&(1u<<static_cast<int>(offer.organ)))) return false;
+        if (run.split_liver && offer.organ==CompanionOrgan::liver) return false;
+        if (offer.companion_registration<0 || planned_liver_split(index,offer)) return true;
+        if (offer.listing<0 || run.en_bloc) return false;
+        if (offer.organ==CompanionOrgan::lung) return true;
+        if (offer.organ==CompanionOrgan::heart &&
+            (schedule.heart_lung_registrations.contains(live_companion_profile(offer)) ||
+             schedule.thoracic_liver_registrations.contains(live_companion_profile(offer)))) return true;
+
+        // A later period can qualify by the time review starts. Check its fixed
+        // priority conditions here, and leave current kidney availability to review.
+        const double distance=companion_distance(donor(index),offer.organ,combined_candidate(offer).location);
+        if (offer.organ==CompanionOrgan::heart) {
+            const auto& entry=schedule.heart_registrations[offer.companion_registration];
+            return std::ranges::any_of(entry.periods,[&](const auto& period) {
+                return period.end>now && period.start<run.expiry && period.status==offer.priority &&
+                    heart_kidney_priority(period,distance);
+            });
+        }
+        const auto& entry=schedule.liver_registrations[offer.companion_registration];
+        const bool discretionary=offer.continue_combined && offer.match_rank>=run.last_mandatory_liver_rank;
+        return std::ranges::any_of(entry.periods,[&](const auto& period) {
+            return period.end>now && period.start<run.expiry && liver_kidney_priority(entry,period,distance,discretionary);
+        });
+    }
+
     bool later_combined_kidney_possible(int index) const {
         const auto& run=allocations[index];
         const auto& offers=*run.combined_candidates;
         return std::any_of(run.combined_order.begin()+run.combined_cursor,run.combined_order.end(),
-            [&](std::size_t j) {
-                const auto& later=offers[j];
-                if (run.split_liver && later.organ==CompanionOrgan::liver) return false;
-                return later.companion_registration<0 || planned_liver_split(index,later) ||
-                    (later.listing>=0 && !run.en_bloc &&
-                     (later.organ!=CompanionOrgan::heart ||
-                      schedule.heart_lung_registrations.contains(live_companion_profile(later)) || (later.priority!=6 &&
-                      nautical_miles(donor(index).location,combined_candidate(later).location)<=500) ||
-                      schedule.thoracic_liver_registrations.contains(live_companion_profile(later))));
-            });
+            [&](std::size_t j) { return can_later_companion_offer_use_kidney(index,offers[j]); });
     }
 
     void rank_liver_remainder(int index) {
@@ -5404,6 +5616,9 @@ private:
     bool rank_run(int index,Location location,const std::unordered_set<int>* excluded,const char* original_rank_event="ranked",
                   bool trace_focal=true) {
         auto& run=allocations[index];
+        const bool rank_held=schedule.rank_active_candidates_during_holds && !run.restored &&
+            run.source_donor<0 && run.match_update==MatchUpdate::none && !run.en_bloc &&
+            policy.kidney_rescue==KidneyRescuePolicy::native;
         if (!schedule.positive_donor_results.empty()) {
             run.ranking_origin=location;
             run.ranking_exclusions=excluded ? std::make_unique<std::unordered_set<int>>(*excluded) : nullptr;
@@ -5458,7 +5673,7 @@ private:
                 auto hla=data.antigen_at(flags,profile);
                 const bool zero=hla&2;
                 const char matched=compatibility[zero];
-                if (matched=='X' || (hla&17) || people[listing.person].busy() || schedule.pancreas_only(i) ||
+                if (matched=='X' || (hla&17) || (!rank_held && people[listing.person].busy()) || schedule.pancreas_only(i) ||
                     (excluded && excluded->contains(listing.person))) continue;
                 const auto& c=data.candidates[profile];
                 if (needs_non_a1 && !non_a1_eligible(i,c)) continue;
@@ -5669,8 +5884,15 @@ private:
         auto& allocation=allocations[index];
         if (allocation.restored || allocation.source_donor>=0) return;
         if (out.rank_reach.is_open()) {
-            auto& rank=allocation.highest_stage_rank[static_cast<std::size_t>(stage)];
+            const auto stage_index=static_cast<std::size_t>(stage);
+            auto& rank=allocation.highest_stage_rank[stage_index];
             rank=std::max(rank,offer.rank);
+            const Time opened=allocation.original_kidney_match_at;
+            if (out.rank_reach_calendar_days && opened>=0 && now>=opened &&
+                now/day-opened/day<out.rank_reach_calendar_days) {
+                auto& window_rank=allocation.highest_window_stage_rank[stage_index];
+                window_rank=std::max(window_rank,offer.rank);
+            }
         }
         if (out.notice_progress.is_open() && allocation.first_acceptance_at>=0 && sides(index)==3) {
             if (stage==RankReach::primary)
@@ -6091,9 +6313,10 @@ private:
         bool distinct_people_ahead=false;
         struct TargetBucket { int position=-1, candidates=0; double weight=0; };
         std::array<std::array<TargetBucket,2>,targeted_rank_limits.size()+1> buckets{};
-        const auto end=std::min(run.ranks.size(),static_cast<std::size_t>(scenario.maximum_rank));
-        for (auto pos=run.front;pos<end;++pos) {
+        for (auto pos=run.front;pos<run.ranks.size();++pos) {
             const auto& row=run.ranks[pos];
+            // An accepted companion offer can precede the kidney-alone list in storage.
+            if (row.rank>scenario.maximum_rank) break;
             if (!can_reach_primary(row.status) || !eligible_for_out_of_sequence(index,row)) continue;
             const int recipient=person(row.listing);
             if (first_person<0) {
@@ -7024,20 +7247,21 @@ private:
         if (pair) a.primary_tried[1]=true;
         Time deadline=std::min(a.expiry,now+limit);
         set_primary(a,side,position,deadline);
+        if (schedule.deep_first_difficulty_odds && !a.restored && a.source_donor<0 && !pair &&
+            !a.en_bloc && !row.dual && row.combined==CompanionOrgan::none && !row.out_of_sequence &&
+            row.rank>500 && a.first_acceptance_at<0)
+            a.primary[side].difficulty_odds=(*schedule.deep_first_difficulty_odds)[kdpi_group(donor(index).kdpi)];
+        if (schedule.deep_remaining_difficulty_odds && !a.restored && a.source_donor<0 && !pair &&
+            !row.out_of_sequence && row.rank>500 && (other_state==Slot::held || other_state==Slot::placed))
+            a.primary[side].difficulty_odds=(*schedule.deep_remaining_difficulty_odds)[kdpi_group(donor(index).kdpi)];
         if (schedule.remaining_program_relation_odds && row.response_rank_group>phase_response_rank_limits.size() &&
             a.accepted_program[1-side]>=0) {
             const bool same=candidate(row.listing).center==a.accepted_program[1-side];
             a.primary[side].response_odds=(*schedule.remaining_program_relation_odds)[same];
         }
         if (schedule.remaining_kidney_odds && !a.restored && a.source_donor<0 && !pair && !row.out_of_sequence &&
-            a.front==static_cast<std::size_t>(position) && row.rank>=2 && row.rank<=remaining_kidney_rank_limits.back() &&
-            (other_state==Slot::held || other_state==Slot::placed)) {
-            const auto group=std::lower_bound(remaining_kidney_rank_limits.begin(),remaining_kidney_rank_limits.end(),row.rank)
-                -remaining_kidney_rank_limits.begin();
-            const auto& d=donor(index);
-            const int cell=4*(d.kdpi>85)+2*d.dcd+(row.distance>250);
-            a.primary[side].response_odds=(*schedule.remaining_kidney_odds)[group][cell];
-        }
+            a.front==static_cast<std::size_t>(position) && (other_state==Slot::held || other_state==Slot::placed))
+            a.primary[side].response_odds=remaining_kidney_response_odds(index,row);
         if (out.primary_rank_outcomes.is_open() && !a.restored && a.source_donor<0 && !pair) {
             const auto rank_band=std::lower_bound(primary_rank_limits.begin(),primary_rank_limits.end(),row.rank)
                 -primary_rank_limits.begin();
@@ -7073,6 +7297,16 @@ private:
         log(index,row,limit==hour ? "initial_primary" : "backup_promoted_to_primary");
         mark_entrant(index,row.listing,EntrantProgress::primary);
         auto lag=primary_lag(index,row,false);
+        const auto refusal_cap=a.first_acceptance_at<0 && schedule.first_primary_refusal_cap
+            ? schedule.first_primary_refusal_cap : schedule.primary_refusal_cap;
+        if (refusal_cap && lag && *lag>*refusal_cap &&
+                row.program_decision<0 && !schedule.clinical.applies(DecisionStage::program,candidate(row.listing).center) &&
+                !a.restored && a.source_donor<0 && !pair && !a.en_bloc && !row.dual &&
+                row.combined==CompanionOrgan::none && !row.out_of_sequence &&
+                !modeled_program_call(index,row,side)) {
+            lag=refusal_cap;
+            a.primary[side].accelerated_refusal=true;
+        }
         if (lag && now+*lag<=deadline) add(now+*lag,Kind::primary_reply,index,position);
         if (lag && now+*lag<deadline && deadline<=schedule.horizon) {
             // A prompt program reply can close the review before its deadline.
@@ -7180,24 +7414,103 @@ private:
         return &schedule.program_proxy[(c.center+1)*schedule.program_proxy_groups+group][cell];
     }
 
+    double phase_response_probability(int index,const Offer& offer,double baseline) const {
+        const auto& fit=*schedule.phase_response_age;
+        const auto& a=allocations[index];
+        const auto& d=donor(index);
+        const auto& listing=registrations[offer.listing];
+        const auto& birth_windows=schedule.listings[offer.listing].score_birthdays;
+        const auto age_at_listing=registration_age(offer.listing,candidate(offer.listing));
+        const double candidate_age=birth_windows ? 18+(a.opened_at-(*birth_windows)[1])/(365.25*day)
+            : age_at_listing>=0 ? age_at_listing+std::max<Time>(0,a.opened_at-listing.listed_at)/(365.25*day)
+            : std::numeric_limits<double>::quiet_NaN();
+        const double donor_age=d.age_months>=0 ? d.age_months/12 : std::numeric_limits<double>::quiet_NaN();
+        const double rank=std::log1p(offer.rank);
+        const double remaining=offer.response_rank_group>phase_response_rank_limits.size();
+        const double p=std::clamp(baseline,1e-8,1-1e-8);
+        const int supply=sides(index);
+        const std::array values{std::log1p(offer.distance),d.kdpi,double(d.dcd),
+            double((supply&1)+((supply&2)!=0)),remaining,rank,
+            remaining*rank,remaining*d.kdpi,std::log(p/(1-p)),donor_age,candidate_age,
+            std::abs(donor_age-candidate_age)};
+        static_assert(values.size()==std::tuple_size_v<decltype(fit.features)>);
+        double log_odds=fit.intercept;
+        for (std::size_t i=0;i<values.size();++i) {
+            const auto& [coefficient,median,missing]=fit.features[i];
+            log_odds+=std::isfinite(values[i]) ? coefficient*values[i] : coefficient*median+missing;
+        }
+        return 1/(1+std::exp(-log_odds));
+    }
+
+    double base_program_call_probability(int index,const Offer& o) const {
+        const auto* recorded=recorded_responses(index,o);
+        return recorded ? recorded->proceeded : data.probability(donor(index),o.rank,o.distance).primary_yes;
+    }
+
+    bool modeled_program_call(int index,const Offer& o,int side) const {
+        const auto& a=allocations[index];
+        double chance=base_program_call_probability(index,o);
+        if (schedule.phase_response_age && o.response_rank_group>0)
+            chance=phase_response_probability(index,o,chance);
+        double adjustment = policy.primary_odds*a.primary[side].response_odds;
+        const bool pair=paired_offer(a,o);
+        const bool as_recorded=schedule.remaining_phase_rates_as_recorded &&
+            o.response_rank_group>phase_response_rank_limits.size();
+        if (!as_recorded && (a.difficult_sides & (pair ? 3 : 1<<side)))
+            adjustment*=a.primary[side].difficulty_odds.value_or(policy.hard_odds);
+        return draw(offer_key(index,o,105))<odds(chance,adjustment);
+    }
+
+    double remaining_kidney_response_odds(int index,const Offer& offer) const {
+        if (!schedule.remaining_kidney_odds || offer.rank<2 || offer.rank>remaining_kidney_rank_limits.back())
+            return 1.;
+        const auto group=std::lower_bound(remaining_kidney_rank_limits.begin(),remaining_kidney_rank_limits.end(),offer.rank)
+            -remaining_kidney_rank_limits.begin();
+        const auto& d=donor(index);
+        const int cell=4*(d.kdpi>85)+2*d.dcd+(offer.distance>250);
+        return (*schedule.remaining_kidney_odds)[group][cell];
+    }
+
+    void group_program_refusal(int index,int position) {
+        if (!schedule.group_provisional_refusals || schedule.program_proxy_by_rank)
+            return;
+        auto& run=allocations[index];
+        const auto& refused=run.ranks[position];
+        const int program=candidate(refused.listing).center;
+        if (run.restored || run.source_donor>=0 || paired_offer(run,refused) ||
+            refused.combined!=CompanionOrgan::none || refused.out_of_sequence || refused.program_decision>=0 ||
+            schedule.clinical.applies(DecisionStage::program,program))
+            return;
+        // Allow for a later remaining-kidney boost. Ignore reductions that depend
+        // on which kidney is available or whether its mate is held at that point.
+        for (int next:run.provisional_positions) {
+            if (next<=position || next==run.out_of_sequence_target) continue;
+            auto& offer=run.ranks[next];
+            if (offer.status!=Status::provisional || offer.dual || offer.combined!=CompanionOrgan::none ||
+                offer.out_of_sequence || offer.program_decision>=0 || !available(offer.listing) ||
+                candidate(offer.listing).center!=program)
+                continue;
+            const double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
+            if (!std::isfinite(adjustment)) continue;
+            const double chance=odds(base_program_call_probability(index,offer),adjustment);
+            if (draw(offer_key(index,offer,105))<chance) continue;
+            stage(run,offer,Status::no);
+            log(index,offer,"grouped_provisional_refusal");
+        }
+    }
+
     void program_reply(int index,int j) {
         auto& a=allocations[index];
         int side=primary_side(a,j);
         if (side<0) return;
         auto& o=a.ranks[j];
-        const auto& d=donor(index);
-        const auto* recorded=recorded_responses(index,o);
-        double chance=recorded ? recorded->proceeded : data.probability(d,o.rank,o.distance).primary_yes;
-        double adjustment = policy.primary_odds*a.primary[side].response_odds;
-        const bool pair=paired_offer(a,o);
-        const bool as_recorded=schedule.remaining_phase_rates_as_recorded &&
-            o.response_rank_group>phase_response_rank_limits.size();
-        if (!as_recorded && (a.difficult_sides & (pair ? 3 : 1<<side))) adjustment*=policy.hard_odds;
-        bool calls=o.program_decision>=0 ? o.program_decision!=0 : draw(offer_key(index,o,105))<odds(chance,adjustment);
+        const bool calls=!a.primary[side].accelerated_refusal &&
+            (o.program_decision>=0 ? o.program_decision!=0 : modeled_program_call(index,o,side));
         if (!registrations[o.listing].active || !calls) {
-            if (registrations[o.listing].active)
+            if (registrations[o.listing].active) {
+                group_program_refusal(index,j);
                 decline(index,j,side,PrimaryOutcome::program_refused,"program_declined_primary");
-            else decline(index,j,side,PrimaryOutcome::candidate_unavailable,"patient_unavailable");
+            } else decline(index,j,side,PrimaryOutcome::candidate_unavailable,"patient_unavailable");
             return;
         }
         auto& primary=a.primary[side];
@@ -7217,6 +7530,7 @@ private:
         if (!primary.patient_reached && primary.outcome_group>=0)
             ++primary_rank_outcomes[primary.outcome_group].patient_called;
         a.primary[side].patient_reached=true;
+        const bool pair=paired_offer(a,o);
         record_kidney_progress(index,side,KidneyProgress::actionable,pair);
         if (a.first_actionable_at<0) a.first_actionable_at=now;
         if (focal_person<0) focal_person=person(o.listing);
@@ -7710,7 +8024,10 @@ private:
             if (out.rank_reach.is_open() && !a.restored) {
                 out.rank_reach << policy.name << ',' << i << ',' << a.list_size;
                 for (const int rank:a.highest_stage_rank) out.rank_reach << ',' << rank;
-                out.rank_reach << ',' << a.original_kidney_match_at << ',' << a.kidney_match_starts << '\n';
+                out.rank_reach << ',' << a.original_kidney_match_at << ',' << a.kidney_match_starts;
+                if (out.rank_reach_calendar_days)
+                    for (const int rank:a.highest_window_stage_rank) out.rank_reach << ',' << rank;
+                out.rank_reach << '\n';
             }
             int supplied=sides(i);
             if (out.notice_progress.is_open() && !a.restored && supplied==3)
@@ -7835,6 +8152,87 @@ private:
     }
 };
 
+std::vector<Scenario> read_scenarios(const Path& path,const Library& library,const BackupWithdrawals& backups,
+                                     const Schedule& schedule) {
+    auto scenarios=read(path.parent_path(),path.filename().string().c_str());
+    std::vector<Scenario> policies;
+    std::set<std::string> names;
+    std::string line;
+    while (std::getline(scenarios,line)) {
+        std::istringstream row(line);
+        if ((row >> std::ws).eof()) continue;
+        Scenario s{};
+        if (!(row >> s.name >> s.first_centers >> s.later_centers >> s.wave_max >> s.cadence >> s.review >>
+           s.teams >> s.provisional_target >> s.info_lead >> s.max_cold >> s.max_elapsed >> s.primary_review >>
+           s.patient_review >> s.crossmatch >> s.distance_weight >> s.primary_odds >> s.program_range_scale >>
+           s.patient_acceptance >> s.release_scale >> s.hard_odds >> s.withdraw_scale >> s.focal_action))
+            throw std::runtime_error("Malformed future policy row");
+        if (s.name.find_first_of(",\"")!=std::string::npos)
+            throw std::runtime_error("Scenario name cannot contain a comma or quote: "+s.name);
+        if (!names.insert(s.name).second)
+            throw std::runtime_error("Duplicate scenario name: "+s.name);
+        if (schedule.forecast.active() && !schedule.forecast.rules.contains(s.name))
+            throw std::runtime_error("Missing focal rule for scenario: "+s.name);
+        if (!(row >> std::ws).eof() && !(row >> s.max_concurrent_primary_offers))
+            throw std::runtime_error("Malformed concurrent primary limit");
+        if (!(row >> std::ws).eof() && !(row >> s.released_kidney_match_probability))
+            throw std::runtime_error("Malformed released kidney probability");
+        if (!(row >> std::ws).eof() && !(row >> s.use_prepared_donor_difficulty))
+            throw std::runtime_error("Malformed donor difficulty selection");
+        if (!(row >> std::ws).eof()) {
+            int split;
+            if (!(row >> split) || split<0 || split>3) throw std::runtime_error("Invalid paired kidney split route");
+            s.paired_kidney_split=static_cast<PairSplit>(split);
+        }
+        if (!(row >> std::ws).eof() && (!(row >> s.unaccepted_kidney_update_seconds) ||
+            s.unaccepted_kidney_update_seconds<0 || s.unaccepted_kidney_update_seconds>1'000'000))
+            throw std::runtime_error("Invalid candidate update window after an unaccepted kidney match");
+        if (!(row >> std::ws).eof() && (!(row >> s.released_kidney_assistance_probability) ||
+            !std::isfinite(s.released_kidney_assistance_probability) || s.released_kidney_assistance_probability<0 ||
+            s.released_kidney_assistance_probability>1))
+            throw std::runtime_error("Invalid released kidney assistance probability");
+        if (!(row >> std::ws).eof()) {
+            int rescue;
+            if (!(row>>rescue) || rescue<0 || rescue>static_cast<int>(KidneyRescuePolicy::center_96_tail))
+                throw std::runtime_error("Invalid kidney rescue policy");
+            s.kidney_rescue=static_cast<KidneyRescuePolicy>(rescue);
+        }
+        if (!(row >> std::ws).eof()) throw std::runtime_error("Extra data in future policy row");
+        if (s.kidney_rescue!=KidneyRescuePolicy::native) {
+            const bool uses_save_rates= !rescue_center_limit(s.kidney_rescue) &&
+                s.kidney_rescue!=KidneyRescuePolicy::sequential;
+            if ((uses_save_rates && !schedule.save_nonuse) || schedule.forecast.active() ||
+                schedule.restored_count() || !schedule.occupied_teams.empty() || schedule.out_of_sequence ||
+                s.unaccepted_kidney_update_seconds || s.released_kidney_match_probability>0)
+                throw std::runtime_error("Paper rescue requires historical rates and a standalone market");
+            if (rescue_tail_policy(s.kidney_rescue) &&
+                (!schedule.save_cold_ischemia || schedule.clinical.active() || !schedule.program_proxy.empty() ||
+                 !schedule.positive_donor_results.empty() || !schedule.documented_kidney_releases.empty() ||
+                 !schedule.paired_biopsy_reports.empty()))
+                throw std::runtime_error("Tail bound requires the published cold model and the fixed native response table");
+        }
+        if (s.use_prepared_donor_difficulty<0 || s.use_prepared_donor_difficulty>1 ||
+            (s.use_prepared_donor_difficulty && !library.has_fitted_difficulty))
+            throw std::runtime_error("A prepared difficulty comparison requires a fitted donor difficulty table");
+        if (s.first_centers<1 || s.later_centers<1 || s.wave_max<1 || s.cadence<1 || s.review<1 ||
+            s.teams<1 || s.provisional_target<1 || s.max_cold<1 || s.max_elapsed<1 ||
+            s.primary_review<1 || s.patient_review<1 || s.crossmatch<1 ||
+            s.patient_acceptance<0 || s.patient_acceptance>1 || s.primary_odds<=0 ||
+            s.distance_weight<0 || s.program_range_scale<0 || s.release_scale<0 ||
+            s.hard_odds<=0 || s.hard_odds>1 || s.withdraw_scale<0 || !std::isfinite(s.withdraw_scale) ||
+            s.focal_action<0 || s.focal_action>2 ||
+            s.max_concurrent_primary_offers<1 || s.max_concurrent_primary_offers>2 ||
+            !std::isfinite(s.released_kidney_match_probability) || s.released_kidney_match_probability<0 ||
+            s.released_kidney_match_probability>1)
+            throw std::runtime_error("Invalid future policy options");
+        if (s.withdraw_scale>0 && backups.rates.empty())
+            throw std::runtime_error("Provisional withdrawal experiment requires a rate table");
+        policies.push_back(std::move(s));
+    }
+    if (!scenarios.eof() || policies.empty()) throw std::runtime_error("No complete simulation run");
+    return policies;
+}
+
 int main(int argc,char** argv) {
     try {
         if (argc!=5 && argc!=6)
@@ -7845,8 +8243,21 @@ int main(int argc,char** argv) {
         BackupWithdrawals backups(argc==6 ? Path(argv[5]) : Path{});
         auto schedule=Schedule(argv[2],library);
         schedule.use_generated_listing_programs(schedule_folder,library);
-        Path rules(argv[3]);
-        auto scenarios=read(rules.parent_path(),rules.filename().string().c_str());
+        const auto policies=read_scenarios(argv[3],library,backups,schedule);
+        const bool online_credits=std::filesystem::exists(schedule_folder/"rescue_online_credits");
+        if (online_credits &&
+            (!schedule.rescue_calibration || !schedule.rescue_credits.empty() ||
+             policies.size()!=2 || policies[0].kidney_rescue!=KidneyRescuePolicy::save_y1 ||
+             policies[1].kidney_rescue!=KidneyRescuePolicy::kdpi_routed))
+            throw std::runtime_error("Online rescue credits require calibrated SAVE Y=1 followed by KDPI routing");
+        const bool trace_rank_reach=std::filesystem::exists(schedule_folder/"trace_rank_reach");
+        int rank_reach_days=0;
+        if (trace_rank_reach) {
+            auto config=read(schedule_folder,"trace_rank_reach");
+            if (!(config >> std::ws).eof() &&
+                (!(config >> rank_reach_days) || rank_reach_days<1 || !(config >> std::ws).eof()))
+                throw std::runtime_error("Rank reach trace expects a positive number of calendar days or an empty file");
+        }
         Output output{Path(argv[4]),schedule.forecast.active(),!schedule.waiting_credit_updates.empty(),
                       !schedule.generated_dialysis_starts.empty(),!schedule.candidate_profile_updates.empty(),
                       schedule.post_acceptance_clock.active(),!schedule.liver_followup.empty(),
@@ -7854,142 +8265,79 @@ int main(int argc,char** argv) {
                       std::filesystem::exists(Path(argv[2])/"trace_entrant_access"),!schedule.kidney_returns.empty(),
                       !schedule.waiting_time_transfers.empty(),!schedule.registration_activity.empty(),bool(schedule.medical_exit_rates),
                       std::filesystem::exists(schedule_folder/"trace_entrant_people"),
-                      std::filesystem::exists(schedule_folder/"trace_rank_reach")};
+                      trace_rank_reach,rank_reach_days};
         if (schedule.generated_medical_urgency) {
-            output.urgency_events.open(Path(argv[4])/"generated_medical_urgency.csv");
-            if (!output.urgency_events) throw std::runtime_error("Could not open generated medical urgency trace");
+            output.open(output.urgency_events,"generated_medical_urgency.csv");
             output.urgency_events << "scenario,listing,second,cause\n";
         }
         if (schedule.medical_activity_rates) {
-            output.medical_activity.open(Path(argv[4])/"waitlist_medical_activity.csv");
-            if (!output.medical_activity) throw std::runtime_error("Could not open the medical activity trace");
+            output.open(output.medical_activity,"waitlist_medical_activity.csv");
             output.medical_activity << "scenario,person,listing,second,event\n";
         }
         if (std::filesystem::exists(schedule_folder/"paired_kidney_biopsy_reports.tsv")) {
-            output.paired_biopsies.open(Path(argv[4])/"paired_kidney_biopsies.csv");
-            if (!output.paired_biopsies) throw std::runtime_error("Could not open paired kidney biopsy trace");
+            output.open(output.paired_biopsies,"paired_kidney_biopsies.csv");
             output.paired_biopsies << "scenario,donor,second,used_for_difficulty,before_primary,prior_mask,updated_mask,left_difficulty_probability\n";
         }
         if (!schedule.first_kidney_left_by_program.empty() || schedule.kidney_side_biopsy) {
-            output.kidney_side_decisions.open(Path(argv[4])/"kidney_side_decisions.csv");
-            if (!output.kidney_side_decisions) throw std::runtime_error("Could not open kidney side decision trace");
+            output.open(output.kidney_side_decisions,"kidney_side_decisions.csv");
             output.kidney_side_decisions << "scenario,donor,second,rank,actor,program,scar_difference,left_probability,side\n";
         }
         if (schedule.generated_medical_urgency || std::filesystem::exists(schedule_folder/"trace_urgency_ranks")) {
-            output.urgency_ranks.open(Path(argv[4])/"medical_urgency_ranks.csv");
-            if (!output.urgency_ranks) throw std::runtime_error("Could not open medical urgency rank trace");
+            output.open(output.urgency_ranks,"medical_urgency_ranks.csv");
             output.urgency_ranks << "scenario,donor,second,listing,rank,allocation_class\n";
         }
         if (schedule.out_of_sequence) {
-            output.out_of_sequence.open(Path(argv[4])/"out_of_sequence.csv");
-            output.out_of_sequence_consideration.open(Path(argv[4])/"out_of_sequence_consideration.csv");
-            if (!output.out_of_sequence || !output.out_of_sequence_consideration)
-                throw std::runtime_error("Could not open out-of-sequence offer traces");
+            output.open(output.out_of_sequence,"out_of_sequence.csv");
+            output.open(output.out_of_sequence_consideration,"out_of_sequence_consideration.csv");
             output.out_of_sequence << "scenario,donor,second,rank,event,program,distance_nm,side,difficult,primary_without_initial_review,attempt\n";
             output.out_of_sequence_consideration << "scenario,donor,opened,kdpi_group,dcd,probability,scheduled\n";
         }
         if (schedule.range_refusal_reach) {
-            output.range_refusal_reach.open(Path(argv[4])/"range_refusal_reach.csv");
-            if (!output.range_refusal_reach) throw std::runtime_error("Could not open range refusal reach trace");
+            output.open(output.range_refusal_reach,"range_refusal_reach.csv");
             output.range_refusal_reach << "scenario,donor,closed_notified,requested_unnotified,closed_unnotified,last_closed_rank\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_primary_rank_outcomes")) {
-            output.primary_rank_outcomes.open(Path(argv[4])/"primary_rank_outcomes.csv");
-            if (!output.primary_rank_outcomes) throw std::runtime_error("Could not open primary outcome trace by rank");
+            output.open(output.primary_rank_outcomes,"primary_rank_outcomes.csv");
             output.primary_rank_outcomes << "scenario,minimum_rank,maximum_rank,other_kidney,opened,patient_called,difficult_side";
             for (const auto* field:primary_outcome_names) output.primary_rank_outcomes << ',' << field;
             output.primary_rank_outcomes << ",pending\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_notice_order")) {
-            output.notice_progress.open(Path(argv[4])/"original_notice_progress.csv");
-            output.placed_notice_order.open(Path(argv[4])/"original_placed_notice_order.csv");
-            if (!output.notice_progress || !output.placed_notice_order)
-                throw std::runtime_error("Could not open original notice order traces");
+            output.open(output.notice_progress,"original_notice_progress.csv");
+            output.open(output.placed_notice_order,"original_placed_notice_order.csv");
             output.notice_progress << "scenario,donor,first_acceptance,notices_before,notices_after,deepest_notice_before,"
                                       "deepest_notice_after,deepest_primary_after,deepest_patient_call_after\n";
             output.placed_notice_order << "scenario,donor,rank,accepted_at,first_notice_order\n";
         }
         if (schedule.recovery_damage) {
-            output.recovery_damage.open(Path(argv[4])/"recovery_damage.csv");
-            if (!output.recovery_damage) throw std::runtime_error("Could not open kidney recovery damage trace");
+            output.open(output.recovery_damage,"recovery_damage.csv");
             output.recovery_damage << "scenario,donor,second,damaged_sides,withdrawn_sides,primary_closed,acceptances_cancelled\n";
         }
         if (schedule.recorded_kidney_weights) {
-            output.kidney_weights.open(Path(argv[4])/"kidney_donor_weights.csv");
-            if (!output.kidney_weights) throw std::runtime_error("Could not open the kidney donor weight trace");
+            output.open(output.kidney_weights,"kidney_donor_weights.csv");
             output.kidney_weights.precision(std::numeric_limits<double>::max_digits10);
             output.kidney_weights << "scenario,donor,weight_kg,recovered,en_bloc,ranked\n";
         }
         if (!schedule.candidate_cpra_updates.empty()) {
-            output.cpra_updates.open(Path(argv[4])/"candidate_cpra_updates.csv");
-            if (!output.cpra_updates) throw std::runtime_error("Could not open dated cPRA trace");
+            output.open(output.cpra_updates,"candidate_cpra_updates.csv");
             output.cpra_updates.precision(std::numeric_limits<double>::max_digits10);
             output.cpra_updates << "scenario,profile,second,cpra,applied\n";
         }
         if (!schedule.heart_entries_after_kidney.empty() || !schedule.kidney_entries_after_heart.empty()) {
-            output.linked_heart_entries.open(Path(argv[4])/"linked_heart_entries.csv");
-            if (!output.linked_heart_entries) throw std::runtime_error("Could not open linked heart entry trace");
+            output.open(output.linked_heart_entries,"linked_heart_entries.csv");
             output.linked_heart_entries << "scenario,second,entry,kidney_listing,admitted\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_heart_offers")) {
-            output.heart_offers.open(Path(argv[4])/"heart_offer_stages.csv");
-            if (!output.heart_offers) throw std::runtime_error("Could not open heart offer trace");
+            output.open(output.heart_offers,"heart_offer_stages.csv");
             output.heart_offers << "scenario,donor,heart_ranked,size_excluded,heart_kidney_eligible_at_match,"
                                    "primary_offers,patient_offers,accepted\n";
         }
         std::uint64_t processed=0;
         int focal=schedule.focal;
-        const bool online_credits=std::filesystem::exists(schedule_folder/"rescue_online_credits");
-        std::vector<Scenario> online_policies;
-        std::string line;
-        while (std::getline(scenarios,line)) {
-            std::istringstream row(line);
-            if ((row >> std::ws).eof()) continue;
-            Scenario s{};
-            if (!(row >> s.name >> s.first_centers >> s.later_centers >> s.wave_max >> s.cadence >> s.review >>
-               s.teams >> s.provisional_target >> s.info_lead >> s.max_cold >> s.max_elapsed >> s.primary_review >>
-               s.patient_review >> s.crossmatch >> s.distance_weight >> s.primary_odds >> s.program_range_scale >>
-               s.patient_acceptance >> s.release_scale >> s.hard_odds >> s.withdraw_scale >> s.focal_action))
-                throw std::runtime_error("Malformed future policy row");
-            if (!(row >> std::ws).eof() && !(row >> s.max_concurrent_primary_offers))
-                throw std::runtime_error("Malformed concurrent primary limit");
-            if (!(row >> std::ws).eof() && !(row >> s.released_kidney_match_probability))
-                throw std::runtime_error("Malformed released kidney probability");
-            if (!(row >> std::ws).eof() && !(row >> s.use_prepared_donor_difficulty))
-                throw std::runtime_error("Malformed donor difficulty selection");
-            if (!(row >> std::ws).eof()) {
-                int split;
-                if (!(row >> split) || split<0 || split>3) throw std::runtime_error("Invalid paired kidney split route");
-                s.paired_kidney_split=static_cast<PairSplit>(split);
-            }
-            if (!(row >> std::ws).eof() && (!(row >> s.unaccepted_kidney_update_seconds) ||
-                s.unaccepted_kidney_update_seconds<0 || s.unaccepted_kidney_update_seconds>1'000'000))
-                throw std::runtime_error("Invalid candidate update window after an unaccepted kidney match");
-            if (!(row >> std::ws).eof() && (!(row >> s.released_kidney_assistance_probability) ||
-                !std::isfinite(s.released_kidney_assistance_probability) || s.released_kidney_assistance_probability<0 ||
-                s.released_kidney_assistance_probability>1))
-                throw std::runtime_error("Invalid released kidney assistance probability");
-            if (!(row >> std::ws).eof()) {
-                int rescue;
-                if (!(row>>rescue) || rescue<0 || rescue>static_cast<int>(KidneyRescuePolicy::center_96_tail))
-                    throw std::runtime_error("Invalid kidney rescue policy");
-                s.kidney_rescue=static_cast<KidneyRescuePolicy>(rescue);
-            }
-            if (!(row >> std::ws).eof()) throw std::runtime_error("Extra data in future policy row");
+        for (const auto& s:policies) {
             if (s.kidney_rescue!=KidneyRescuePolicy::native) {
-                const bool uses_save_rates= !rescue_center_limit(s.kidney_rescue) &&
-                    s.kidney_rescue!=KidneyRescuePolicy::sequential;
-                if ((uses_save_rates && !schedule.save_nonuse) || schedule.forecast.active() || schedule.out_of_sequence ||
-                    s.unaccepted_kidney_update_seconds || s.released_kidney_match_probability>0)
-                    throw std::runtime_error("Paper rescue requires historical rates and a standalone market");
-                if (rescue_tail_policy(s.kidney_rescue) &&
-                    (!schedule.save_cold_ischemia || schedule.clinical.active() || !schedule.program_proxy.empty() ||
-                     !schedule.positive_donor_results.empty() || !schedule.documented_kidney_releases.empty() ||
-                     !schedule.paired_biopsy_reports.empty()))
-                    throw std::runtime_error("Tail bound requires the published cold model and the fixed native response table");
                 if (!output.rescue_donors.is_open()) {
-                    output.rescue_donors.open(Path(argv[4])/"rescue_donors.csv");
-                    if (!output.rescue_donors) throw std::runtime_error("Could not open rescue workload output");
+                    output.open(output.rescue_donors,"rescue_donors.csv");
                     output.rescue_donors << "scenario,donor,save_rank,save_batch,routed,first_rescue_at,first_rescue_rank,waves,"
                        "rescue_contacts,max_rescue_centers,max_rescue_candidates,max_per_center,queued_contacts,"
                        "started_contacts,queue_seconds,timed_out_reviews,started_candidate_reviews,unavailable_at_reply,tail_bound";
@@ -7998,46 +8346,24 @@ int main(int argc,char** argv) {
                     output.rescue_donors << '\n';
                 }
             }
-            if (s.use_prepared_donor_difficulty<0 || s.use_prepared_donor_difficulty>1 ||
-                (s.use_prepared_donor_difficulty && !library.has_fitted_difficulty))
-                throw std::runtime_error("A prepared difficulty comparison requires a fitted donor difficulty table");
-            if (s.first_centers<1 || s.later_centers<1 || s.wave_max<1 || s.cadence<1 || s.review<1 ||
-                s.teams<1 || s.provisional_target<1 || s.max_cold<1 || s.max_elapsed<1 ||
-                s.primary_review<1 || s.patient_review<1 || s.crossmatch<1 ||
-                s.patient_acceptance<0 || s.patient_acceptance>1 || s.primary_odds<=0 ||
-                s.distance_weight<0 || s.program_range_scale<0 || s.release_scale<0 ||
-                s.hard_odds<=0 || s.hard_odds>1 || s.withdraw_scale<0 || !std::isfinite(s.withdraw_scale) ||
-                s.focal_action<0 || s.focal_action>2 ||
-                s.max_concurrent_primary_offers<1 || s.max_concurrent_primary_offers>2 ||
-                !std::isfinite(s.released_kidney_match_probability) || s.released_kidney_match_probability<0 ||
-                s.released_kidney_match_probability>1)
-                throw std::runtime_error("Invalid future policy options");
-            if (s.withdraw_scale>0 && backups.rates.empty())
-                throw std::runtime_error("Provisional withdrawal experiment requires a rate table");
             if (s.unaccepted_kidney_update_seconds && !output.candidate_updates.is_open()) {
-                output.candidate_updates.open(Path(argv[4])/"forecast_candidate_update_reruns.csv");
-                if (!output.candidate_updates) throw std::runtime_error("Could not open candidate update rerun trace");
+                output.open(output.candidate_updates,"forecast_candidate_update_reruns.csv");
                 output.candidate_updates << "scenario,donor,second,event,side_mask\n";
             }
             if (s.released_kidney_assistance_probability && !output.released_kidney_assistance.is_open()) {
-                output.released_kidney_assistance.open(Path(argv[4])/"released_kidney_assistance.csv");
-                if (!output.released_kidney_assistance) throw std::runtime_error("Could not open released kidney assistance trace");
+                output.open(output.released_kidney_assistance,"released_kidney_assistance.csv");
                 output.released_kidney_assistance << "scenario,donor,run,second,event,side_mask,rank\n";
             }
-            if (online_credits) online_policies.push_back(s);
-            else processed+=Market(library,backups,schedule,s,output,focal).run();
+            if (!online_credits) processed+=Market(library,backups,schedule,s,output,focal).run();
         }
         if (online_credits) {
-            if (!schedule.rescue_calibration || !schedule.rescue_credits.empty() ||
-                online_policies.size()!=2 || online_policies[0].kidney_rescue!=KidneyRescuePolicy::save_y1 ||
-                online_policies[1].kidney_rescue!=KidneyRescuePolicy::kdpi_routed)
-                throw std::runtime_error("Online rescue credits require calibrated SAVE Y=1 followed by KDPI routing");
             int routed_focal=schedule.focal;
-            Market reference(library,backups,schedule,online_policies[0],output,focal);
-            Market routed(library,backups,schedule,online_policies[1],output,routed_focal);
+            Market reference(library,backups,schedule,policies[0],output,focal);
+            Market routed(library,backups,schedule,policies[1],output,routed_focal);
             processed=reference.run_with_credit_consumer(routed);
         }
-        if (!scenarios.eof() || !processed) throw std::runtime_error("No complete simulation run");
+        if (!processed) throw std::runtime_error("No complete simulation run");
+        output.finish();
         std::cout << processed << " events scheduled\n";
     } catch(const std::exception& error) {
         std::cerr << error.what() << '\n';
