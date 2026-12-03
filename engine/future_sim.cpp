@@ -286,6 +286,7 @@ struct Schedule {
     bool group_provisional_refusals=false;
     bool reuse_program_refusal_screen=false;
     bool group_after_mate_placement=false;
+    bool group_when_all_sides_difficult=false;
     bool group_initial_reply_clock=false;
     bool group_initial_interest_draw=false;
     bool rank_active_candidates_during_holds=false;
@@ -902,9 +903,10 @@ struct Schedule {
         }
         reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
         group_after_mate_placement=std::filesystem::exists(path/"group_after_mate_placement");
+        group_when_all_sides_difficult=std::filesystem::exists(path/"group_when_all_sides_difficult");
         group_initial_reply_clock=std::filesystem::exists(path/"group_initial_reply_clock");
         group_initial_interest_draw=std::filesystem::exists(path/"group_initial_interest_draw");
-        group_provisional_refusals=reuse_program_refusal_screen || group_after_mate_placement ||
+        group_provisional_refusals=reuse_program_refusal_screen || group_after_mate_placement || group_when_all_sides_difficult ||
             std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
         if (remaining_phase_rates_as_recorded && !phase_proxy)
@@ -8530,21 +8532,38 @@ private:
         };
         const double choice=draw(offer_key(index,offer,105));
         const bool needs_side_bound=choice<upper_chance(adjustment);
+        const char* event=reused ? "reused_grouped_no" : "grouped_no";
+        const char* detail=reused ? "reused_grouped_provisional_refusal" : "grouped_provisional_refusal";
         if (needs_side_bound) {
-            if (!schedule.group_after_mate_placement) return false;
-            int side=run.slots[0]==Slot::placed ? 1 : 0;
-            if (run.slots[1-side]!=Slot::placed || run.slots[side]!=Slot::open ||
-                !(run.difficult_sides&(1<<side)) || (offer.refused_sides&(1<<side))) return false;
-            // A transplanted mate cannot return to this list as an easier offer.
-            const double penalty=schedule.deep_remaining_difficulty_odds && offer.rank>500 ?
-                (*schedule.deep_remaining_difficulty_odds)[kdpi_group(donor(index).kdpi)] : policy.hard_odds;
+            double penalty=policy.hard_odds;
+            const int recovered=sides(index);
+            const int quality=kdpi_group(donor(index).kdpi);
+            if (schedule.group_when_all_sides_difficult && recovered && (run.difficult_sides&recovered)==recovered) {
+                // No easier side can come back to this list. Allow every possible review phase.
+                if (offer.rank>500) {
+                    if (schedule.deep_first_difficulty_odds)
+                        penalty=std::max(penalty,(*schedule.deep_first_difficulty_odds)[quality]);
+                    if (schedule.deep_remaining_difficulty_odds)
+                        penalty=std::max(penalty,(*schedule.deep_remaining_difficulty_odds)[quality]);
+                }
+                event="all_difficult_grouped_no";
+                detail="all_difficult_grouped_provisional_refusal";
+            } else {
+                if (!schedule.group_after_mate_placement) return false;
+                const int side=run.slots[0]==Slot::placed ? 1 : 0;
+                if (run.slots[1-side]!=Slot::placed || run.slots[side]!=Slot::open ||
+                    !(run.difficult_sides&(1<<side)) || (offer.refused_sides&(1<<side))) return false;
+                // A transplanted mate cannot return to this list as an easier offer.
+                if (schedule.deep_remaining_difficulty_odds && offer.rank>500)
+                    penalty=(*schedule.deep_remaining_difficulty_odds)[quality];
+                event="placed_mate_grouped_no";
+                detail="placed_mate_grouped_provisional_refusal";
+            }
             if (!(penalty>0 && penalty<1) || choice<upper_chance(adjustment*penalty)) return false;
         }
         stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
-        record_original_offer_event(out.final_responses,index,offer,
-            needs_side_bound ? "placed_mate_grouped_no" : reused ? "reused_grouped_no" : "grouped_no");
-        log(index,offer,needs_side_bound ? "placed_mate_grouped_provisional_refusal" :
-            reused ? "reused_grouped_provisional_refusal" : "grouped_provisional_refusal");
+        record_original_offer_event(out.final_responses,index,offer,event);
+        log(index,offer,detail);
         return true;
     }
 

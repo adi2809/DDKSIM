@@ -972,6 +972,47 @@ def check_group_after_mate_placement(binary, fixture, work, policies):
     assert {row["disposition"] for row in rows(adjusted/"forecast_kidney_progress.csv")}=={"transplanted","expired"}
 
 
+def check_group_when_all_sides_difficult(binary, fixture, work, policies):
+    schedule = work/"all_difficult_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0 3\n")
+    (schedule/"arrival_information_ready.tsv").write_text("0 160\n")
+    (schedule/"listings.tsv").write_text("0 0 -12000\n1 1 -5000\n2 2 -1\n")
+    (schedule/"group_provisional_refusals").touch()
+    (schedule/"trace_final_responses").touch()
+    candidates = schedule/"candidates.tsv"
+    entries = [line.split() for line in candidates.read_text().splitlines()]
+    for row in entries[:3]:
+        row[1] = "0"
+    candidates.write_text("".join("\t".join(row) + "\n" for row in entries))
+    decisions = schedule/"decisions.tsv"
+    groups = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join(" ".join([*row, "1", ".95"]) + "\n" for row in groups))
+    policy = work/"all_difficult_policy.tsv"
+    fields = policies.read_text().split()
+    fields[19] = "1e-10"
+    policy.write_text(" ".join(fields) + "\n")
+    table = schedule/"arrival_kidney_difficulty.tsv"
+    flag = schedule/"group_when_all_sides_difficult"
+    for name, samples in (("both", "0 0 1\n"), ("one", "0 1 0\n")):
+        table.write_text(samples)
+        baseline = work/f"difficult_{name}_baseline"
+        result = run(binary, schedule, policy, baseline)
+        assert result.returncode == 0, result.stderr
+        flag.touch()
+        treated = work/f"difficult_{name}_grouped"
+        result = run(binary, schedule, policy, treated)
+        assert result.returncode == 0, result.stderr
+        flag.unlink()
+        baseline_events, treated_events = (rows(output/"final_responses.csv") for output in (baseline, treated))
+        added = {row["rank"] for row in treated_events if row["event"] == "all_difficult_grouped_no"}
+        if name == "both":
+            assert added and added <= {row["rank"] for row in baseline_events if row["event"] == "program_no"}, added
+        else:
+            assert treated_events == baseline_events
+        assert rows(treated/"transplants.csv") == rows(baseline/"transplants.csv")
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -1128,6 +1169,7 @@ def main():
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         check_group_after_mate_placement(binary, fixture, work, ordinary_policies)
+        check_group_when_all_sides_difficult(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr
