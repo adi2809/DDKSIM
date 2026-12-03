@@ -161,6 +161,29 @@ def check_completed_final_check(binary, fixture, work, policies):
     assert (placement["patient_acceptance_second"], placement["hospital_check_in_second"],
             placement["final_check_second"], placement["absolute_second"]) == ("-45", "-10", "-5", "220"), placement
 
+    cutoffs = schedule/"trace_kidney_inventory.tsv"
+    cutoffs.write_text("0\n219\n220\n")
+    snapshot = work/"completed_check_inventory"
+    result = run(binary, schedule, policies, snapshot)
+    assert result.returncode == 0, result.stderr
+    opening = {row["second"]: row for row in rows(snapshot/"kidney_inventory.csv") if row["cohort"] == "opening"}
+    assert [opening[t]["awaiting_surgery"] for t in ("0", "219", "220")] == ["1", "1", "0"], opening
+    assert opening["220"]["transplanted"] == "1", opening
+    for name in ("donors.csv", "transplants.csv", "waitlist.csv"):
+        assert (snapshot/name).read_bytes() == (output/name).read_bytes(), name
+    cutoffs.write_text("0\n80\n165\n220\n")
+    (active/"index_held.tsv").write_text("0\t0\t165\n")
+    transport.write_text("0\t-45\t-18\t80\t220\t1\n")
+    snapshot = work/"transport_inventory"
+    result = run(binary, schedule, policies, snapshot)
+    assert result.returncode == 0, result.stderr
+    opening = {row["second"]: row for row in rows(snapshot/"kidney_inventory.csv") if row["cohort"] == "opening"}
+    assert opening["0"]["in_transit"] == "1", opening
+    assert opening["80"]["awaiting_final_checks"] == "1", opening
+    assert opening["165"]["awaiting_surgery"] == "1", opening
+    assert opening["220"]["transplanted"] == "1", opening
+    (active/"index_held.tsv").write_text("0\t0\t-5\n")
+
     for label, surgery, outcome in (("failed", 220, 0), ("unknown", 220, -1), ("past_surgery", -2, 1)):
         transport.write_text(f"0\t-45\t-18\t-10\t{surgery}\t{outcome}\n")
         result = run(binary, schedule, policies, work/f"completed_check_{label}")

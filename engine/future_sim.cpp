@@ -2116,7 +2116,7 @@ enum class Kind {
     rescue_program_reply, rescue_patient_reply,
     initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, rescue_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
-    out_of_sequence_review, advance, release, day_end
+    out_of_sequence_review, advance, release, day_end, kidney_inventory_snapshot
 };
 struct Event {
     Time at; Kind kind;
@@ -2393,11 +2393,16 @@ struct AllocationCounts {
                 primary_outcomes[side][i]+=run.primary_outcomes[side][i];
     }
 };
-struct KidneyHandoff { Time available_at=0; int destination_profile=-1; };
+struct KidneyHandoff {
+    Time available_at=0;
+    int destination_profile=-1;
+    bool trip_underway=false;
+};
 struct AcceptedKidneyClock {
     Time departure=0, check_in=0, final_check=0;
     int destination_profile=-1;
     int recorded_final_check=-1;
+    bool final_check_passed=false;
     bool active() const { return destination_profile>=0; }
 };
 struct HepatitisReview {
@@ -2524,6 +2529,8 @@ struct Output {
     int rank_reach_calendar_days = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
+    std::ofstream kidney_inventory;
+    std::vector<Time> kidney_inventory_times;
     std::ofstream notice_progress, placed_notice_order, first_acceptance_frontier;
     std::ofstream out_of_sequence_consideration;
     std::ofstream recovery_damage, rescue_donors;
@@ -2782,6 +2789,7 @@ public:
             add(schedule.positive_donor_results[i].second,Kind::positive_donor_result,i);
         for (int i=0;i<static_cast<int>(schedule.documented_kidney_releases.size());++i)
             add(schedule.documented_kidney_releases[i].second,Kind::documented_kidney_release,i);
+        for (Time clock:out.kidney_inventory_times) add(clock,Kind::kidney_inventory_snapshot,0);
         for (Time clock=0; clock<schedule.horizon; clock+=day) add(clock,Kind::day_end,0);
         add(schedule.horizon,Kind::day_end,0);
     }
@@ -2838,6 +2846,7 @@ public:
                     break;
                 case Kind::waiting_time_transfer: apply_waiting_time_transfer(schedule.waiting_time_transfers[e.owner]); break;
                 case Kind::day_end: save_day(); break;
+                case Kind::kidney_inventory_snapshot: save_kidney_inventory(); break;
                 case Kind::team_available: --programs[e.owner].teams; review(e.owner); break;
                 case Kind::primary_dispatch: dispatch_primary_reviews(e.owner); break;
                 case Kind::restore_market: restore_market(); break;
@@ -4052,6 +4061,8 @@ private:
         a.ready=supplied.ready;
         a.expiry=supplied.allocation_end;
         const auto clamp=schedule.arrivals[original].clamp;
+        if (supplied.placed_sides && clamp>now)
+            throw std::runtime_error("A previously transplanted kidney requires cross-clamp at or before opening");
         for (int side=0;side<2;++side) {
             if (supplied.open_sides & (1<<side)) a.slots[side]=Slot::open;
             if (supplied.placed_sides & (1<<side)) a.slots[side]=Slot::placed;
@@ -4148,7 +4159,7 @@ private:
                     throw std::runtime_error("Starting held kidney transport needs recovery and a staged clock");
                 a.accepted_at[side]=trip.accepted;
                 a.accepted_clocks[side]={trip.departure,trip.check_in,hold.final_check,current_profile(hold.listing),
-                                         trip.final_check_passes};
+                                         trip.final_check_passes,hold.final_check<now && trip.final_check_passes==1};
                 if (hold.sides==3) a.accepted_clocks[1]=a.accepted_clocks[0];
                 if (hold.final_check>=now) add(hold.final_check,Kind::post_acceptance_check,run,hold.position);
                 add(trip.reperfusion,Kind::crossmatch_done,run,hold.position);
@@ -7853,6 +7864,9 @@ private:
         if (!kidney_eligible(offer.listing,offer.combined) || failed) {
             release_held(run,side,HoldRelease::final_checks);
         } else {
+            clock.final_check_passed=true;
+            if (paired_offer(match,offer) && !match.split_released_kidneys)
+                match.accepted_clocks[1].final_check_passed=true;
             log(run,offer,"final_checks_passed");
             split_accepted_pair(run,position);
         }
@@ -7897,7 +7911,7 @@ private:
 
     void remember_kidney_handoff(int original,int side,const AcceptedKidneyClock& clock) {
         if (clock.active() && clock.departure<=now)
-            kidney_handoffs[original][side]={clock.check_in,clock.destination_profile};
+            kidney_handoffs[original][side]={clock.check_in,clock.destination_profile,now<clock.check_in};
     }
 
     void split_accepted_pair(int index,int position) {
@@ -8228,6 +8242,54 @@ private:
         if (schedule.medical_exit_rates) out.daily << ',' << exits[5];
         out.daily << '\n';
     }
+    void save_kidney_inventory() {
+        struct Inventory {
+            int awaiting_recovery=0, preclamp_holds=0, open=0, held_without_transport_clock=0,
+                awaiting_departure=0, in_transit=0, awaiting_final_checks=0, awaiting_surgery=0,
+                transplanted=0, expired=0;
+        };
+        std::array<Inventory,2> cohorts;
+        for (int donor=0;donor<static_cast<int>(schedule.arrivals.size());++donor) {
+            const bool opening=donor<schedule.restored_count();
+            const auto& times=schedule.arrivals[donor];
+            if (!opening && times.arrival>=now) continue;
+            auto& counts=cohorts[!opening];
+            const auto& original=allocations[donor];
+            for (int side=0;side<2;++side) {
+                if (!(sides(donor)&(1<<side))) continue;
+                const int run=original.released_runs[side]>=0 ? original.released_runs[side] : donor;
+                const auto& match=allocations[run];
+                const auto slot=match.slots[side];
+                if (times.clamp>now) {
+                    ++counts.awaiting_recovery;
+                    counts.preclamp_holds+=slot==Slot::held;
+                } else if (slot==Slot::open) ++counts.open;
+                else if (slot==Slot::placed) ++counts.transplanted;
+                else if (slot==Slot::expired) ++counts.expired;
+                else if (slot==Slot::held) {
+                    const auto& clock=match.accepted_clocks[side];
+                    if (!clock.active()) ++counts.held_without_transport_clock;
+                    else if (now<clock.departure) {
+                        const auto& prior_trip=kidney_handoffs[donor][side];
+                        if (prior_trip.trip_underway && now<prior_trip.available_at) ++counts.in_transit;
+                        else ++counts.awaiting_departure;
+                    }
+                    else if (now<clock.check_in) ++counts.in_transit;
+                    else if (!clock.final_check_passed || pending_hepatitis_review(run,match.holds[side]<0 ? 0 : side))
+                        ++counts.awaiting_final_checks;
+                    else ++counts.awaiting_surgery;
+                } else throw std::logic_error("A recovered kidney has no current inventory state");
+            }
+        }
+        constexpr std::array names{"opening","generated"};
+        for (std::size_t i=0;i<cohorts.size();++i) {
+            const auto& c=cohorts[i];
+            out.kidney_inventory << policy.name << ',' << now << ',' << names[i] << ','
+                << c.awaiting_recovery << ',' << c.preclamp_holds << ',' << c.open << ','
+                << c.held_without_transport_clock << ',' << c.awaiting_departure << ',' << c.in_transit << ','
+                << c.awaiting_final_checks << ',' << c.awaiting_surgery << ',' << c.transplanted << ',' << c.expired << '\n';
+        }
+    }
     void save_donors() {
         for (int i=0;i<static_cast<int>(schedule.arrivals.size());++i) {
             const auto& a=allocations[i];
@@ -8533,6 +8595,20 @@ int main(int argc,char** argv) {
             output.original_rank_head.precision(std::numeric_limits<double>::max_digits10);
             output.original_rank_head << "scenario,donor,second,rank,person,listing,tier,ranking_kdpi,cpra,score_source,"
                                       "zero_abdr,distance_nm,dual,points,urgency_seconds,tiebreak_seconds\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_kidney_inventory.tsv")) {
+            auto config=read(schedule_folder,"trace_kidney_inventory.tsv");
+            while (!(config>>std::ws).eof()) {
+                Time cutoff;
+                if (!(config>>cutoff) || cutoff<0 || cutoff>schedule.horizon ||
+                    (!output.kidney_inventory_times.empty() && cutoff<=output.kidney_inventory_times.back()))
+                    throw std::runtime_error("Kidney inventory times must be increasing seconds within the simulation");
+                output.kidney_inventory_times.push_back(cutoff);
+            }
+            if (output.kidney_inventory_times.empty()) throw std::runtime_error("Missing kidney inventory times");
+            output.open(output.kidney_inventory,"kidney_inventory.csv");
+            output.kidney_inventory << "scenario,second,cohort,awaiting_recovery,preclamp_holds,open,held_without_transport_clock,"
+                                     "awaiting_departure,in_transit,awaiting_final_checks,awaiting_surgery,transplanted,expired\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_notice_order")) {
             output.open(output.notice_progress,"original_notice_progress.csv");
