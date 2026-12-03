@@ -485,6 +485,48 @@ def check_rank_program_odds(binary, fixture, work, policies):
     assert result.returncode == 1 and "must cover KDPI through 100" in result.stderr, result
 
 
+def check_reused_program_refusal_screen(binary, fixture, work, policies):
+    schedule = work/"reused_program_refusal_input"
+    copytree(fixture, schedule)
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"arrival_information_ready.tsv").write_text("0\t100\n")
+    candidates = schedule/"candidates.tsv"
+    entries = [line.split() for line in candidates.read_text().splitlines()]
+    entries[2][1] = entries[0][1]
+    candidates.write_text("".join("\t".join(row)+"\n" for row in entries))
+    decisions = schedule/"decisions.tsv"
+    initial = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join("\t".join([*row,"1",".0001"])+"\n" for row in initial))
+    design = list(product(range(2),range(3),range(128)))
+    for name, values in (("outreach_waves.tsv",(1,20)),("outreach_ranges.tsv",(1,1,1))):
+        (schedule/name).write_text("".join("\t".join(map(str,(*cell,*values)))+"\n" for cell in design))
+    (schedule/"primary_refusal_cap.tsv").write_text("1\n")
+    (schedule/"trace_final_responses").touch()
+    for switches in ("group_provisional_refusals","reuse_program_refusal_screen"):
+        (schedule/switches).touch()
+        output = work/switches
+        result = run(binary,schedule,policies,output)
+        assert result.returncode == 0, result.stderr
+        events = rows(output/"final_responses.csv")
+        if switches == "group_provisional_refusals":
+            assert any(x["event"]=="primary" and x["rank"]=="3" for x in events), events
+        else:
+            reused, = [x for x in events if x["event"]=="reused_grouped_no"]
+            assert reused["rank"]=="3", reused
+            assert any(x["event"]=="program_no" and x["rank"]=="2" for x in events), events
+            assert not any(x["event"]=="primary" and x["rank"]=="3" for x in events), events
+        (schedule/switches).unlink()
+
+    (schedule/"reuse_program_refusal_screen").touch()
+    (schedule/"program_proceed_odds_by_rank.tsv").write_text("3\n100\t1\t1\t1e12\t1e12\n")
+    output = work/"reused_screen_keeps_positive"
+    result = run(binary,schedule,policies,output)
+    assert result.returncode == 0, result.stderr
+    placement, = rows(output/"transplants.csv")
+    assert placement["matched_rank"]=="3", placement
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -601,6 +643,7 @@ def main():
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_rank_program_odds(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
+        check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr

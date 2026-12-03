@@ -276,6 +276,7 @@ struct Schedule {
     int primary_program_teams = 0;
     Time primary_review_start_delay = 0;
     bool group_provisional_refusals=false;
+    bool reuse_program_refusal_screen=false;
     bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
     std::optional<std::array<std::array<double,8>,remaining_kidney_rank_limits.size()>> remaining_kidney_odds;
@@ -815,7 +816,9 @@ struct Schedule {
             if (!(input>>primary_review_start_delay) || primary_review_start_delay<0 || !(input>>std::ws).eof())
                 throw std::runtime_error("Primary review start delay requires one nonnegative integer");
         }
-        group_provisional_refusals=std::filesystem::exists(path/"group_provisional_refusals");
+        reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
+        group_provisional_refusals=reuse_program_refusal_screen ||
+            std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
         if (remaining_phase_rates_as_recorded && !phase_proxy)
             throw std::runtime_error("Recorded remaining-kidney rates require the phase response fit");
@@ -2589,6 +2592,7 @@ using ProvisionalProgressByRank = std::array<ProvisionalProgress,provisional_ran
 
 struct Allocation : AllocationCounts {
     std::unique_ptr<ProvisionalProgressByRank> provisional_progress;
+    std::unique_ptr<std::unordered_map<int,int>> earliest_program_refusal;
     FirstAcceptanceFrontier first_acceptance_frontier;
     std::unique_ptr<KidneyRescue> rescue;
     std::unique_ptr<RankedBatch> ranked_batch;
@@ -6347,6 +6351,7 @@ private:
         }
         close_primary_reviews(index);
         run.remaining_pancreas_match.reset();
+        run.earliest_program_refusal.reset();
         std::vector<Offer>().swap(run.ranks);
         std::vector<int>().swap(run.provisional_positions);
         std::vector<Contact>().swap(run.contacts);
@@ -7105,9 +7110,11 @@ private:
                 log(i,o,yes ? "provisional_yes" : "candidate_declined_at_review");
                 if (yes) {
                     record_rank_reach(i,o,RankReach::interested);
-                    Time delay=withdrawals.delay(draw(offer_key(i,o,112)),policy.withdraw_scale);
-                    if (delay>0 && now+delay<a.expiry)
-                        add(now+delay,Kind::backup_withdrawal,i,j);
+                    if (!reuse_program_refusal(i,j)) {
+                        Time delay=withdrawals.delay(draw(offer_key(i,o,112)),policy.withdraw_scale);
+                        if (delay>0 && now+delay<a.expiry)
+                            add(now+delay,Kind::backup_withdrawal,i,j);
+                    }
                 }
                 add(now,Kind::advance,i);
                 break;
@@ -8164,6 +8171,39 @@ private:
         return (group==groups.end() ? groups.back() : *group).multiplier[offer.rank>=schedule.deep_program_rank];
     }
 
+    bool close_grouped_refusal(int index,int position,bool reused) {
+        auto& run=allocations[index];
+        auto& offer=run.ranks[position];
+        if (position==run.out_of_sequence_target || offer.status!=Status::provisional ||
+            offer.dual || offer.combined!=CompanionOrgan::none || offer.out_of_sequence ||
+            offer.program_decision>=0 || !available(offer.listing))
+            return false;
+        // Use an upper bound across the two side states, rank phases and clamp bands.
+        double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
+        if (!schedule.program_rank_odds.empty()) {
+            const auto& by_phase=ranked_program_odds(index,offer);
+            adjustment*=std::max(by_phase[0],by_phase[1]);
+        }
+        if (!std::isfinite(adjustment)) return false;
+        const double base_chance=odds(base_program_call_probability(index,offer),adjustment);
+        const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
+            odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
+        if (draw(offer_key(index,offer,105))<chance) return false;
+        stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
+        record_original_offer_event(out.final_responses,index,offer,reused ? "reused_grouped_no" : "grouped_no");
+        log(index,offer,reused ? "reused_grouped_provisional_refusal" : "grouped_provisional_refusal");
+        return true;
+    }
+
+    bool reuse_program_refusal(int index,int position) {
+        const auto& run=allocations[index];
+        if (!run.earliest_program_refusal) return false;
+        const int program=candidate(run.ranks[position].listing).center;
+        const auto previous=run.earliest_program_refusal->find(program);
+        return previous!=run.earliest_program_refusal->end() && position>previous->second &&
+            close_grouped_refusal(index,position,true);
+    }
+
     void group_program_refusal(int index,int position) {
         if (!schedule.group_provisional_refusals || schedule.program_proxy_by_rank)
             return;
@@ -8174,29 +8214,15 @@ private:
             refused.combined!=CompanionOrgan::none || refused.out_of_sequence || refused.program_decision>=0 ||
             schedule.clinical.applies(DecisionStage::program,program))
             return;
-        // Allow for a later remaining-kidney boost. Ignore reductions that depend
-        // on which kidney is available or whether its mate is held at that point.
+        if (schedule.reuse_program_refusal_screen && schedule.program_proxy.empty()) {
+            if (!run.earliest_program_refusal)
+                run.earliest_program_refusal=std::make_unique<std::unordered_map<int,int>>();
+            auto [prior,_]=run.earliest_program_refusal->emplace(program,position);
+            prior->second=std::min(prior->second,position);
+        }
         for (int next:run.provisional_positions) {
-            if (next<=position || next==run.out_of_sequence_target) continue;
-            auto& offer=run.ranks[next];
-            if (offer.status!=Status::provisional || offer.dual || offer.combined!=CompanionOrgan::none ||
-                offer.out_of_sequence || offer.program_decision>=0 || !available(offer.listing) ||
-                candidate(offer.listing).center!=program)
-                continue;
-            double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
-            if (!schedule.program_rank_odds.empty()) {
-                const auto& by_phase=ranked_program_odds(index,offer);
-                adjustment*=std::max(by_phase[0],by_phase[1]);
-            }
-            if (!std::isfinite(adjustment)) continue;
-            // Bound the odds over every clamp band the later review could reach.
-            const double base_chance=odds(base_program_call_probability(index,offer),adjustment);
-            const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
-                odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
-            if (draw(offer_key(index,offer,105))<chance) continue;
-            stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
-            record_original_offer_event(out.final_responses,index,offer,"grouped_no");
-            log(index,offer,"grouped_provisional_refusal");
+            if (next>position && candidate(run.ranks[next].listing).center==program)
+                close_grouped_refusal(index,next,false);
         }
     }
 
