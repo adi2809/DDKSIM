@@ -634,8 +634,6 @@ struct Schedule {
             throw std::runtime_error("Choose one follow-up outreach clock");
         if (outreach_sequence || continuation_clock) {
             if (outreach_ranges.empty()) throw std::runtime_error("Outreach continuation requires grouped outreach");
-            if (outreach_sequence && !std::filesystem::exists(path/"outreach_positioned.tsv"))
-                throw std::runtime_error("The history-based outreach clock needs positioned waves");
             auto input=read(path,outreach_sequence ? "outreach_sequence.tsv" : "outreach_continuation.tsv");
             int stages=outreach_sequence ? sequence_groups : continuation_groups;
             outreach_continuation.resize(4*stages);

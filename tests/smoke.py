@@ -1,5 +1,6 @@
 """Exercise the native engine with an artificial two-sided donor and paired policies."""
 import csv
+from itertools import product
 from pathlib import Path
 import resource
 from shutil import copytree
@@ -629,6 +630,26 @@ def main():
         assert frontier["first_acceptance"] == first_acceptance["patient_acceptance_second"], frontier
         assert frontier["first_acceptance_rank"] == first_acceptance["matched_rank"], frontier
         assert int(frontier["deepest_patient_call"]) >= int(frontier["first_acceptance_rank"]), frontier
+
+        grouped = work/"grouped_outreach_input"
+        copytree(fixture, grouped)
+        wave_cells = list(product(range(2), range(3), range(128)))
+        (grouped/"outreach_waves.tsv").write_text("".join(
+            f"{dcd} {phase} {sample} 1 3000\n" for dcd, phase, sample in wave_cells))
+        (grouped/"outreach_ranges.tsv").write_text("".join(
+            f"{dcd} {phase} {sample} 1 1 1\n" for dcd, phase, sample in wave_cells))
+        (grouped/"outreach_sequence.tsv").write_text("".join(
+            f"{dcd} {kidneys} {phase} {sample} 1 5\n"
+            for dcd, kidneys, phase, sample in product(range(2), (1, 2), range(28), range(128))))
+        grouped_output = work/"grouped_outreach_output"
+        result = run(binary, grouped, ordinary_policies, grouped_output)
+        assert result.returncode == 0, result.stderr
+        allocated, = rows(grouped_output/"donors.csv")
+        assert int(allocated["notice_waves"]) >= 2, allocated
+
+        (grouped/"outreach_ranges.tsv").unlink()
+        invalid = run(binary, grouped, ordinary_policies, work/"invalid_sequence")
+        assert invalid.returncode == 1 and "Outreach continuation requires grouped outreach" in invalid.stderr, invalid
 
         reference_row = policies.read_text().splitlines()[0]
         bad_policies = work/"invalid_policies.tsv"
