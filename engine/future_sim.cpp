@@ -19,6 +19,7 @@
 #include <queue>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -2682,6 +2683,7 @@ struct Allocation : AllocationCounts {
     std::unordered_set<int> centers;
     std::size_t front = 0, cursor = 0;
     int pending = 0, provisional = 0;
+    std::string_view traced_queue_wait;
 
     std::array<int,2> distinct_released_matches() const {
         return {released_runs[0],released_runs[1]==released_runs[0] ? -1 : released_runs[1]};
@@ -2694,7 +2696,7 @@ struct Output {
     std::ofstream donors, daily, transplants, focal, events, forecast_offers, focal_status, planned_registrations, focal_closures;
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
     std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
-    std::ofstream provisional_progress;
+    std::ofstream provisional_progress, ordinary_queue;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -6145,6 +6147,7 @@ private:
             return;
         }
         if (schedule_expiration) add(run.expiry,Kind::expire,index);
+        trace_queue_wait(index,"opening");
         add(std::max(now,run.ready),Kind::ready,index);
         reschedule(index,now);
         if (policy.ranked_batch && !run.restored && run.source_donor<0 && !run.en_bloc &&
@@ -6343,6 +6346,7 @@ private:
     }
     void finish(int index) {
         auto& run=allocations[index];
+        if (!run.traced_queue_wait.empty()) trace_queue_wait(index,"closed");
         save_provisional_progress(index,now,true);
         run.finished=true;
         if (run.rescue) {
@@ -6358,6 +6362,7 @@ private:
     }
     void expire(int index) {
         auto& run=allocations[index];
+        if (!run.traced_queue_wait.empty()) trace_queue_wait(index,"closed");
         const bool pair=!run.split_released_kidneys &&
                         (run.en_bloc || (run.holds[0]>=0 && run.ranks[run.holds[0]].dual));
         for (int side=0;side<(pair ? 1 : 2);++side) {
@@ -7469,6 +7474,14 @@ private:
         add(now,Kind::advance,index);
     }
 
+    void trace_queue_wait(int index,std::string_view reason) {
+        if (!out.ordinary_queue.is_open()) return;
+        auto& run=allocations[index];
+        if (run.restored || run.source_donor>=0 || run.en_bloc || run.rescue || run.traced_queue_wait==reason) return;
+        run.traced_queue_wait=reason;
+        out.ordinary_queue << policy.name << ',' << index << ',' << now << ',' << reason << '\n';
+    }
+
     void advance(int index) {
         auto& a=allocations[index];
         if (a.rescue) {
@@ -7481,8 +7494,11 @@ private:
             release(index,true);
             return;
         }
-        if (a.combined_blocks_kidney || now>=a.expiry || !primary_capacity(index) ||
-            a.sides_waiting_for_candidate_updates) return;
+        if (now>=a.expiry) return;
+        if (a.combined_blocks_kidney || a.sides_waiting_for_candidate_updates)
+            return trace_queue_wait(index,"allocation_paused");
+        if (!primary_capacity(index))
+            return trace_queue_wait(index,open_offer_units(a)>0 ? "primary_in_progress" : "no_open_kidney");
         if (a.out_of_sequence_review_pending && try_out_of_sequence(index))
             a.out_of_sequence_review_pending=false;
         if (a.out_of_sequence_target>=0) {
@@ -7494,10 +7510,11 @@ private:
             };
             if (a.front<static_cast<std::size_t>(pos) && eligible_for_out_of_sequence(index,row) &&
                     std::any_of(a.ranks.begin()+a.front,a.ranks.begin()+pos,still_ahead)) {
-                if (row.status==Status::awaiting) return;
+                if (row.status==Status::awaiting) return trace_queue_wait(index,"initial_response");
                 if (row.status==Status::provisional ||
                     (row.status==Status::not_sent && schedule.out_of_sequence->primary_without_initial_review)) {
-                    if (!offer_primary_to_available_side(index,pos,true)) return;
+                    if (!offer_primary_to_available_side(index,pos,true))
+                        return trace_queue_wait(index,now<a.ready ? "donor_information" : "allocation_paused");
                 }
             }
             a.out_of_sequence_target=-1;
@@ -7505,7 +7522,7 @@ private:
                 log_out_of_sequence(index,row,"target_closed_before_primary");
                 retry_out_of_sequence(index);
             }
-            if (!primary_capacity(index)) return;
+            if (!primary_capacity(index)) return trace_queue_wait(index,"primary_in_progress");
         }
         bool awaiting_availability=false;
         for (auto pos=a.front;pos<a.ranks.size();++pos) {
@@ -7530,7 +7547,7 @@ private:
                 awaiting_availability=true;
                 continue;
             }
-            if (row.dual && pending_primaries(a)) return;
+            if (row.dual && pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
             // A second registration can be reconsidered after this person's current reply.
             if (person_has_primary(index,row.listing)) {
                 awaiting_availability=true;
@@ -7538,23 +7555,29 @@ private:
             }
             if (row.status==Status::not_sent) {
                 reschedule(index,now,WaveTiming::priority);
-                return;
+                return trace_queue_wait(index,"priority_notice");
             }
-            if (row.status!=Status::provisional) return;
+            if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response");
             if (a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
                 row.combined==CompanionOrgan::none) {
-                if (pending_primaries(a)) return;
+                if (pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
                 const auto& original=allocations[donor_id(index)];
                 if (std::ranges::any_of(original.distinct_released_matches(),[&](int released) {
                     return released>=0 && pending_primaries(allocations[released]);
-                })) return;
-                if (start_ranked_batch(index,pos)) return;
+                })) return trace_queue_wait(index,"primary_in_progress");
+                if (start_ranked_batch(index,pos))
+                    return trace_queue_wait(index,now<a.ready ? "donor_information" :
+                        a.ranked_batch ? "primary_in_progress" : "allocation_paused");
             }
-            if (!offer_primary_to_available_side(index,static_cast<int>(pos))) return;
-            if (!primary_capacity(index)) return;
+            if (!offer_primary_to_available_side(index,static_cast<int>(pos)))
+                return trace_queue_wait(index,now<a.ready ? "donor_information" : "allocation_paused");
+            if (!primary_capacity(index)) return trace_queue_wait(index,"primary_in_progress");
         }
-        if (!awaiting_availability && pending_primaries(a)==0 && !invite_candidate_updates(index) &&
-            num(a,Slot::held)==0) expire(index);
+        if (awaiting_availability) return trace_queue_wait(index,"candidate_or_side_unavailable");
+        if (pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
+        if (invite_candidate_updates(index)) return trace_queue_wait(index,"allocation_paused");
+        if (num(a,Slot::held)==0) expire(index);
+        else trace_queue_wait(index,"no_eligible_rank");
     }
 
     int available_kidney_mask(const Allocation& run,const Offer& row) const {
@@ -9198,6 +9221,10 @@ int main(int argc,char** argv) {
             output.open(output.provisional_progress,"provisional_progress.csv");
             output.provisional_progress << "scenario,donor,observed_at,allocation_deadline,finished,placed,expired,transferred,minimum_rank,entered,"
                 << "promoted,withdrawn,grouped_refused,closed_unavailable,closed_other,waiting_active,waiting_held,waiting_inactive\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_ordinary_queue")) {
+            output.open(output.ordinary_queue,"ordinary_queue.csv");
+            output.ordinary_queue << "scenario,donor,second,reason\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
             auto config=read(schedule_folder,"trace_original_rank_head.tsv");

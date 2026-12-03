@@ -518,6 +518,24 @@ def check_reused_program_refusal_screen(binary, fixture, work, policies):
             assert not any(x["event"]=="primary" and x["rank"]=="3" for x in events), events
         (schedule/switches).unlink()
 
+    (schedule/"group_provisional_refusals").touch()
+    (schedule/"trace_ordinary_queue").touch()
+    traced = work/"traced_ordinary_queue"
+    result = run(binary, schedule, policies, traced)
+    assert result.returncode == 0, result.stderr
+    baseline = work/"group_provisional_refusals"
+    for name in ("donors.csv", "transplants.csv", "waitlist.csv", "final_responses.csv"):
+        assert (traced/name).read_bytes() == (baseline/name).read_bytes(), name
+    waits = [(int(row["second"]), row["reason"]) for row in rows(traced/"ordinary_queue.csv")]
+    expected = ("opening", "priority_notice", "initial_response", "primary_in_progress", "closed")
+    assert waits == sorted(waits, key=lambda item: item[0]), waits
+    assert all(any(reason == item for _, reason in waits) for item in expected), waits
+    assert waits[-1][1] == "closed", waits
+    assert sum(next_at - at for (at, reason), (next_at, _) in zip(waits, waits[1:])
+               if reason == "priority_notice") > 0, waits
+    (schedule/"trace_ordinary_queue").unlink()
+    (schedule/"group_provisional_refusals").unlink()
+
     (schedule/"reuse_program_refusal_screen").touch()
     (schedule/"program_proceed_odds_by_rank.tsv").write_text("3\n100\t1\t1\t1e12\t1e12\n")
     output = work/"reused_screen_keeps_positive"
