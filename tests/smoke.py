@@ -962,6 +962,38 @@ def check_reused_program_refusal_screen(binary, fixture, work, policies):
     assert placement["matched_rank"]=="3", placement
 
 
+def check_timed_program_clearance(binary, fixture, work, policies):
+    schedule = work/"timed_clearance_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"arrival_information_ready.tsv").write_text("0\t160\n")
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    candidates = schedule/"candidates.tsv"
+    entries = [line.split() for line in candidates.read_text().splitlines()]
+    for row in entries[:3]:
+        row[1] = "0"
+    candidates.write_text("".join("\t".join(row) + "\n" for row in entries))
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join("\t".join([*line.split()[:-2], "1", ".0001"]) + "\n"
+                                 for line in decisions.read_text().splitlines()))
+    (schedule/"program_proceed_odds_by_rank.tsv").write_text("3\n100\t1\t1\t1e12\t1e12\n")
+    (schedule/"trace_initial_responses").touch()
+    (schedule/"trace_final_responses").touch()
+
+    ordinary, screened = work/"timed_clearance_ordinary", work/"timed_clearance_active"
+    result = run(binary, schedule, policies, ordinary)
+    assert result.returncode == 0, result.stderr
+    (schedule/"timed_program_clearance.tsv").write_text("20\n")
+    result = run(binary, schedule, policies, screened)
+    assert result.returncode == 0, result.stderr
+    assert rows(screened/"initial_responses.csv") == rows(ordinary/"initial_responses.csv")
+    events = rows(screened/"final_responses.csv")
+    removed = [(row["rank"], row["second"]) for row in events if row["event"] == "timed_program_no"]
+    assert removed == [("1", "120"), ("2", "120")], events
+    assert [(row["rank"],row["event"]) for row in events if row["event"] == "accepted"] == [("3","accepted")]
+    assert not any(row["rank"] in ("1","2") and row["event"] == "primary" for row in events)
+
+
 def check_donor_program_proceed(binary, fixture, work, policies):
     schedule = work/"donor_program_proceed_input"
     copytree(fixture, schedule)
@@ -1236,6 +1268,7 @@ def main():
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         check_rank_typing(binary, fixture, work, ordinary_policies)
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
+        check_timed_program_clearance(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         check_group_after_mate_placement(binary, fixture, work, ordinary_policies)
         check_group_when_all_sides_difficult(binary, fixture, work, ordinary_policies)

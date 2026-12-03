@@ -286,6 +286,7 @@ struct Schedule {
     bool shared_program_teams = false;
     Time primary_review_start_delay = 0;
     Time remaining_kidney_review_delay = 0;
+    Time timed_program_clearance = 0;
     static constexpr std::size_t confirmation_samples = 32;
     std::optional<std::array<std::array<Time,2>,confirmation_samples>> remaining_kidney_confirmation;
     bool group_provisional_refusals=false;
@@ -930,6 +931,12 @@ struct Schedule {
                         throw std::runtime_error("Remaining kidney confirmation requires 32 pairs of seconds from zero to one day");
             if (!(input>>std::ws).eof())
                 throw std::runtime_error("Unexpected remaining kidney confirmation data");
+        }
+        if (std::filesystem::exists(path/"timed_program_clearance.tsv")) {
+            auto input=read(path,"timed_program_clearance.tsv");
+            if (!(input>>timed_program_clearance) || timed_program_clearance<0 ||
+                timed_program_clearance>day || !(input>>std::ws).eof())
+                throw std::runtime_error("Timed program clearance requires seconds between zero and one day");
         }
         reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
         group_after_mate_placement=std::filesystem::exists(path/"group_after_mate_placement");
@@ -2427,7 +2434,7 @@ enum class Kind {
     initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, primary_review_start,
     rescue_settle, ranked_batch_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
-    out_of_sequence_review, advance, backup_refill, priority_notice_wake, clamp_outreach_update, release, day_end,
+    out_of_sequence_review, timed_program_clearance, advance, backup_refill, priority_notice_wake, clamp_outreach_update, release, day_end,
     kidney_inventory_snapshot
 };
 struct Event {
@@ -6955,6 +6962,10 @@ private:
         ++run.program_notices;
         int contact=static_cast<int>(run.contacts.size());
         run.centers.insert(center);
+        if (schedule.timed_program_clearance>0 && rows.size()>1 && !run.restored && run.source_donor<0 &&
+            !run.rescue && !run.en_bloc && !schedule.out_of_sequence && !schedule.program_proxy_by_rank &&
+            !schedule.clinical.applies(DecisionStage::program,center) && schedule.timed_program_clearance<run.expiry-now)
+            add(now+schedule.timed_program_clearance,Kind::timed_program_clearance,index,contact);
         Time deadline=std::min(now+hour,run.expiry);
         run.contacts.push_back({center,deadline,std::move(rows),now});
         trace_initial_contact(index,contact,false);
@@ -7466,6 +7477,7 @@ private:
                 break;
             }
             case Kind::backup_withdrawal: withdraw_backup(i,j); break;
+            case Kind::timed_program_clearance: clear_program_contact(i,j); break;
             case Kind::primary_review_start:
                 if (auto* review=find_primary(a,j);review && review->start_review_at==now) {
                     review->start_review_at=-1;
@@ -8604,20 +8616,22 @@ private:
         return odds_by_phase;
     }
 
-    bool close_grouped_refusal(int index,int position,bool reused) {
-        auto& run=allocations[index];
-        auto& offer=run.ranks[position];
+    struct GroupedRefusal { const char* event; const char* detail; };
+
+    std::optional<GroupedRefusal> grouped_refusal(int index,int position,bool reused) const {
+        const auto& run=allocations[index];
+        const auto& offer=run.ranks[position];
         if (position==run.out_of_sequence_target || offer.status!=Status::provisional ||
             offer.dual || offer.combined!=CompanionOrgan::none || offer.out_of_sequence ||
             offer.program_decision>=0 || !available(offer.listing))
-            return false;
+            return std::nullopt;
         // Use an upper bound across the two side states, rank phases and clamp bands.
         double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
         if (!schedule.program_rank_odds.empty()) {
             const auto by_phase=ranked_program_odds(index,offer);
             adjustment*=std::max(by_phase[0],by_phase[1]);
         }
-        if (!std::isfinite(adjustment)) return false;
+        if (!std::isfinite(adjustment)) return std::nullopt;
         const double base=base_program_call_probability(index,offer);
         const auto upper_chance=[&](double factor) {
             double chance=odds(base,factor);
@@ -8644,22 +8658,46 @@ private:
                 event="all_difficult_grouped_no";
                 detail="all_difficult_grouped_provisional_refusal";
             } else {
-                if (!schedule.group_after_mate_placement) return false;
+                if (!schedule.group_after_mate_placement) return std::nullopt;
                 const int side=run.slots[0]==Slot::placed ? 1 : 0;
                 if (run.slots[1-side]!=Slot::placed || run.slots[side]!=Slot::open ||
-                    !(run.difficult_sides&(1<<side)) || (offer.refused_sides&(1<<side))) return false;
+                    !(run.difficult_sides&(1<<side)) || (offer.refused_sides&(1<<side))) return std::nullopt;
                 // A transplanted mate cannot return to this list as an easier offer.
                 if (schedule.deep_remaining_difficulty_odds && offer.rank>500)
                     penalty=(*schedule.deep_remaining_difficulty_odds)[quality];
                 event="placed_mate_grouped_no";
                 detail="placed_mate_grouped_provisional_refusal";
             }
-            if (!(penalty>0 && penalty<1) || choice<upper_chance(adjustment*penalty)) return false;
+            if (!(penalty>0 && penalty<1) || choice<upper_chance(adjustment*penalty)) return std::nullopt;
         }
+        return GroupedRefusal{event,detail};
+    }
+
+    void close_grouped_offer(int index,int position,GroupedRefusal refusal) {
+        auto& run=allocations[index];
+        auto& offer=run.ranks[position];
         stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
-        record_original_offer_event(out.final_responses,index,offer,event);
-        log(index,offer,detail);
+        record_original_offer_event(out.final_responses,index,offer,refusal.event);
+        log(index,offer,refusal.detail);
+    }
+
+    bool close_grouped_refusal(int index,int position,bool reused) {
+        const auto refusal=grouped_refusal(index,position,reused);
+        if (!refusal) return false;
+        close_grouped_offer(index,position,*refusal);
         return true;
+    }
+
+    void clear_program_contact(int index,int contact) {
+        const auto& run=allocations[index];
+        if (now>=run.expiry || open_offer_units(run)==0) return;
+        std::vector<int> refused;
+        for (int position:run.contacts[contact].rows)
+            if (grouped_refusal(index,position,false)) refused.push_back(position);
+        if (refused.size()<2) return;
+        for (int position:refused)
+            close_grouped_offer(index,position,{"timed_program_no","timed_program_provisional_refusal"});
+        add(now,Kind::advance,index);
     }
 
     bool reuse_program_refusal(int index,int position) {
