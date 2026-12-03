@@ -609,6 +609,7 @@ def main():
         (trace_fixture/"trace_first_acceptance_frontier").touch()
         (trace_fixture/"trace_provisional_progress").touch()
         (trace_fixture/"trace_rank_stage_time.tsv").write_text("2\n")
+        (trace_fixture/"trace_initial_responses").touch()
         trace_output = work/"frontier_output"
         result = run(binary, trace_fixture, ordinary_policies, trace_output)
         assert result.returncode == 0, result.stderr
@@ -631,6 +632,32 @@ def main():
         assert frontier["first_acceptance"] == first_acceptance["patient_acceptance_second"], frontier
         assert frontier["first_acceptance_rank"] == first_acceptance["matched_rank"], frontier
         assert int(frontier["deepest_patient_call"]) >= int(frontier["first_acceptance_rank"]), frontier
+
+        responses = rows(trace_output/"initial_responses.csv")
+        for rank in ("1", "2"):
+            pair = [row for row in responses if row["rank"] == rank]
+            assert [row["event"] for row in pair] == ["notice", "yes"], pair
+            assert 0 <= int(pair[1]["second"]) - int(pair[0]["second"]) <= 3600, pair
+
+        interest_fixture = work/"interest_by_notice_phase_input"
+        copytree(trace_fixture, interest_fixture)
+        decisions = interest_fixture/"decisions.tsv"
+        decisions.write_text("".join(" ".join([*cells[:4], ".5", *cells[5:]]) + "\n"
+                                     for cells in map(str.split, decisions.read_text().splitlines())))
+        interest = interest_fixture/"initial_interest_odds_by_rank.tsv"
+        interest.write_text("1 1000000000000 0.000000000001\n2147483647 1 1\n")
+        for clamp, expected in ((160, "yes"), (100, "no")):
+            (interest_fixture/"arrivals.tsv").write_text(f"0 100 {clamp}\n")
+            outcome = work/f"interest_phase_{clamp}"
+            result = run(binary, interest_fixture, ordinary_policies, outcome)
+            assert result.returncode == 0, result.stderr
+            rank_one = [row for row in rows(outcome/"initial_responses.csv") if row["rank"] == "1"]
+            assert [row["event"] for row in rank_one] == ["notice", expected], rank_one
+            assert rank_one[0]["second"] == "100", rank_one
+        interest.write_text("100 1 1\n")
+        invalid_interest = run(binary, interest_fixture, ordinary_policies, work/"incomplete_initial_odds")
+        assert invalid_interest.returncode == 1, invalid_interest
+        assert "Initial interest odds must cover every rank" in invalid_interest.stderr, invalid_interest
 
         grouped = work/"grouped_outreach_input"
         copytree(fixture, grouped)

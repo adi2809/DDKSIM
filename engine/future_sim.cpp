@@ -266,6 +266,8 @@ struct Schedule {
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
     int deep_program_rank = 0;
     std::vector<RankOddsByQuality> program_rank_odds;
+    struct InitialRankOdds { int maximum_rank; double pre_clamp, post_clamp; };
+    std::vector<InitialRankOdds> initial_rank_odds;
     std::vector<ClampOddsByQuality> primary_clamp_odds;
     const ClampOddsByQuality& clamp_odds_for(double kdpi) const {
         const auto group=std::ranges::lower_bound(primary_clamp_odds,kdpi,{},&ClampOddsByQuality::maximum_kdpi);
@@ -737,6 +739,21 @@ struct Schedule {
             if (!(input>>value) || value<=0 || value>hour || !(input>>std::ws).eof())
                 throw std::runtime_error(std::string("Invalid review delay in ")+file);
             *cap=value;
+        }
+        if (std::filesystem::exists(path/"initial_interest_odds_by_rank.tsv")) {
+            auto input=read(path,"initial_interest_odds_by_rank.tsv");
+            int previous_rank=0;
+            while (!(input>>std::ws).eof()) {
+                InitialRankOdds factor{};
+                if (!(input>>factor.maximum_rank>>factor.pre_clamp>>factor.post_clamp) ||
+                    factor.maximum_rank<=previous_rank || !std::isfinite(factor.pre_clamp) ||
+                    !std::isfinite(factor.post_clamp) || factor.pre_clamp<=0 || factor.post_clamp<=0)
+                    throw std::runtime_error("Invalid initial interest odds by rank");
+                initial_rank_odds.push_back(factor);
+                previous_rank=factor.maximum_rank;
+            }
+            if (previous_rank!=std::numeric_limits<int>::max())
+                throw std::runtime_error("Initial interest odds must cover every rank");
         }
         if (std::filesystem::exists(path/"program_proceed_odds_by_rank.tsv")) {
             auto input=read(path,"program_proceed_odds_by_rank.tsv");
@@ -2680,6 +2697,7 @@ struct Output {
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
     std::ofstream rank_stage_times;
+    std::ofstream initial_responses;
     int rank_stage_threshold = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
@@ -6632,6 +6650,13 @@ private:
         return selected;
     }
 
+    void record_initial_response(int index,const Offer& offer,const char* event) {
+        if (!out.initial_responses.is_open() || offer.dual || offer.combined!=CompanionOrgan::none) return;
+        const auto& allocation=allocations[index];
+        if (allocation.restored || allocation.source_donor>=0 || allocation.en_bloc || allocation.rescue) return;
+        out.initial_responses << policy.name << ',' << index << ',' << offer.rank << ',' << event << ',' << now << '\n';
+    }
+
     void notify_rank(int index,int position) {
         auto& run=allocations[index];
         auto& entry=run.ranks[position];
@@ -6643,6 +6668,7 @@ private:
             run.deepest_notice[phase]=std::max(run.deepest_notice[phase],entry.rank);
         }
         stage(run,entry,Status::awaiting);
+        record_initial_response(index,entry,"notice");
         record_rank_reach(index,entry,RankReach::noticed);
         log(index,entry,"electronic_notice");
         mark_entrant(index,entry.listing,EntrantProgress::noticed);
@@ -6913,6 +6939,15 @@ private:
         const auto& waves=selected.empty() ? schedule.outreach_empirical[origin] : selected;
         return waves[draw_key%waves.size()];
     }
+    double initial_notice_rank_factor(int index,const Offer& offer,Time noticed_at) const {
+        const auto& run=allocations[index];
+        if (schedule.initial_rank_odds.empty() || run.restored || run.source_donor>=0 || run.en_bloc ||
+            offer.dual || offer.combined!=CompanionOrgan::none) return 1.;
+        const auto factor=std::ranges::lower_bound(schedule.initial_rank_odds,offer.rank,{},
+                                                   &Schedule::InitialRankOdds::maximum_rank);
+        return noticed_at<schedule.arrivals[index].clamp ? factor->pre_clamp : factor->post_clamp;
+    }
+
     void review(int center) {
         auto& program=programs[center];
         auto effect=schedule.center_interest_odds.find(center);
@@ -6961,7 +6996,8 @@ private:
                     std::binary_search(c.range_rows.begin(),c.range_rows.end(),j)) continue;
                 const auto& p=data.probability(donor(run),offer.rank,offer.distance);
                 auto choice=offer_key(run,offer,101);
-                offer.interest=draw(choice)<odds(p.provisional,center_multiplier*a.donor_interest_odds);
+                const double factor=initial_notice_rank_factor(run,offer,c.noticed_at);
+                offer.interest=draw(choice)<odds(p.provisional,center_multiplier*a.donor_interest_odds*factor);
                 Time response=initial_response_time(c,offer.rank,offer.interest,choice+1);
                 if (response<=c.deadline) add(response,Kind::initial_reply,run,j);
             }
@@ -7041,6 +7077,7 @@ private:
                     auto& o=a.ranks[row];
                     if (o.status!=Status::awaiting) continue;
                     o.initial_refused=event.kind==Kind::range_reply && registrations[o.listing].active;
+                    if (o.initial_refused) record_initial_response(i,o,"no");
                     stage(a,o,Status::no);
                     log(i,o,event.kind==Kind::range_reply ? "range_refused" : "initial_deadline");
                     ++closed;
@@ -7063,6 +7100,7 @@ private:
                 const bool active=registrations[o.listing].active;
                 bool yes=o.interest && active;
                 o.initial_refused=!o.interest && active;
+                if (active) record_initial_response(i,o,yes ? "yes" : "no");
                 stage(a,o,yes ? Status::provisional : Status::no);
                 log(i,o,yes ? "provisional_yes" : "candidate_declined_at_review");
                 if (yes) {
@@ -9156,6 +9194,10 @@ int main(int argc,char** argv) {
             output.notice_progress << "scenario,donor,first_acceptance,notices_before,notices_after,deepest_notice_before,"
                                       "deepest_notice_after,deepest_primary_after,deepest_patient_call_after\n";
             output.placed_notice_order << "scenario,donor,rank,accepted_at,first_notice_order\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_initial_responses")) {
+            output.open(output.initial_responses,"initial_responses.csv");
+            output.initial_responses << "scenario,donor,rank,event,second\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_rank_stage_time.tsv")) {
             auto config=read(schedule_folder,"trace_rank_stage_time.tsv");
