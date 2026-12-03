@@ -237,6 +237,7 @@ def check_primary_program_teams(binary, fixture, work, policies):
     (schedule/"active_allocations.tsv").write_text("2\n")
     (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
     (schedule/"clinical_responses.tsv").write_text("0\t-1\t-1\t-1\t12\t1\t1\n1\t-1\t-1\t-1\t8\t1\t1\n")
+    (schedule/"trace_primary_program_work").touch()
     candidates = schedule/"candidates.tsv"
     lines = [line.split("\t") for line in candidates.read_text().splitlines()]
     lines[1][1] = lines[3][1] = lines[0][1]
@@ -262,6 +263,10 @@ def check_primary_program_teams(binary, fixture, work, policies):
         calls = [row["time"] for row in rows(output/"focal_events.csv")
                  if row["donor"] == "1" and row["event"] == "patient_called"]
         assert calls == expected, calls
+        review, = [row for row in rows(output/"primary_program_work.csv") if row["donor"] == "1"]
+        started = "0" if capacity is None else "12"
+        assert (review["offer_opened"], review["queued"], review["review_started"], review["program_ended"]) == (
+            "0", "0", started, expected[0] if expected else str(stop)), review
         if stop == 18:
             other, = [row for row in rows(output/"donors.csv") if row["donor"]=="1"]
             assert other["primary_timeouts"] == "1", other
@@ -284,6 +289,9 @@ def check_primary_program_teams(binary, fixture, work, policies):
         if not expected:
             younger, = [row for row in rows(output/"donors.csv") if row["donor"] == "1"]
             assert younger["primary_timeouts"] == "1", younger
+            review, = [row for row in rows(output/"primary_program_work.csv") if row["donor"] == "1"]
+            assert (review["review_started"], review["program_ended"], review["outcome"]) == (
+                "-1", str(deadline), "program_deadline"), review
     (schedule/"primary_program_teams.tsv").unlink()
     result = run(binary, schedule, policies, work/"opening_queue_without_capacity")
     assert result.returncode == 1 and "requires primary program teams" in result.stderr, result

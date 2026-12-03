@@ -2392,6 +2392,9 @@ struct PrimaryOffer {
     Time opened_at = -1, start_review_at = -1;
     int side = -1, offered_sides = 0, accepted_sides = 0;
     bool batch_consent = false;
+    Time queued_at = -1, program_started_at = -1;
+    int program_trace_center = -1;
+    bool program_reported = false;
 };
 struct RankedBatch {
     std::map<int,PrimaryOffer> reviews;
@@ -2620,7 +2623,7 @@ struct PrimaryProgram { int active = 0; std::deque<ProgramWork> queue; };
 struct Output {
     std::ofstream donors, daily, transplants, focal, events, forecast_offers, focal_status, planned_registrations, focal_closures;
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
-    std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts;
+    std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -2962,6 +2965,7 @@ public:
 
     std::uint64_t finish_market() {
         save_donors();
+        if (out.primary_program_work.is_open()) save_pending_primary_work();
         if (out.primary_rank_outcomes.is_open()) save_primary_rank_outcomes();
         if (!entrant_progress.empty()) save_entrant_access();
         const auto focal=focal_person>=0 ? people[focal_person].exit : Exit::waiting;
@@ -4317,6 +4321,7 @@ private:
         auto& a=allocations[run];
         auto& primary=a.primary[side];
         if (static_cast<PrimaryPhase>(phase)==PrimaryPhase::queued_program_review) {
+            primary.queued_at=now;
             queued_primaries.push_back({run,primary.position,elapsed});
             add(primary.deadline,Kind::primary_deadline,run,primary.position);
             return;
@@ -4324,7 +4329,11 @@ private:
         bool patient=static_cast<PrimaryPhase>(phase)==PrimaryPhase::patient_reply;
         primary.patient_reached=patient;
         if (patient) ++a.patients;
-        else if (!primary_programs.empty()) occupy_primary_team(run,side);
+        else {
+            primary.queued_at=primary.program_started_at=now;
+            primary.program_trace_center=candidate(a.ranks[primary.position].listing).center;
+            if (!primary_programs.empty()) occupy_primary_team(run,side);
+        }
         auto delay=primary_lag(run,a.ranks[primary.position],patient,elapsed);
         if (delay && *delay<=primary.deadline)
             add(*delay,patient ? Kind::patient_reply : Kind::primary_reply,run,primary.position);
@@ -7707,6 +7716,7 @@ private:
     }
 
     void dispatch_or_begin_primary(int index,int position,PrimaryOffer& primary,bool deadline_scheduled) {
+        primary.queued_at=now;
         if (primary_programs.empty()) {
             begin_primary_program_review(index,position,primary,deadline_scheduled);
             return;
@@ -7744,6 +7754,8 @@ private:
     void begin_primary_program_review(int index,int position,PrimaryOffer& primary,bool deadline_scheduled) {
         auto& run=allocations[index];
         auto& row=run.ranks[position];
+        primary.program_started_at=now;
+        primary.program_trace_center=candidate(row.listing).center;
         if (deadline_scheduled) log(index,row,"primary_program_review_started");
         if (out.primary_program_starts.is_open())
             out.primary_program_starts << policy.name << ',' << donor_id(index) << ',' << index << ','
@@ -7815,6 +7827,7 @@ private:
     void clear_primary(int index,PrimaryOffer& primary,PrimaryOutcome outcome) {
         auto& run=allocations[index];
         const auto& row=run.ranks[primary.position];
+        save_primary_work(index,primary,now,primary_outcome_names[static_cast<std::size_t>(outcome)]);
         release_primary_team(primary);
         if (row.out_of_sequence && outcome!=PrimaryOutcome::accepted)
             log_out_of_sequence(index,row,primary_outcome_names[static_cast<std::size_t>(outcome)]);
@@ -7823,6 +7836,29 @@ private:
             ++primary_rank_outcomes[group].closed[static_cast<std::size_t>(outcome)];
         --registrations[row.listing].kidney_primary_reviews;
         primary={};
+    }
+
+    void save_primary_work(int index,PrimaryOffer& primary,Time end,const char* outcome) {
+        if (!out.primary_program_work.is_open() || primary.program_reported || primary.position<0 ||
+            (primary.opened_at<0 && primary.queued_at<0)) return;
+        const auto& run=allocations[index];
+        const auto& row=run.ranks[primary.position];
+        const int program=primary.program_trace_center>=0 ? primary.program_trace_center : candidate(row.listing).center;
+        out.primary_program_work << policy.name << ',' << donor_id(index) << ',' << index << ',' << program << ','
+            << row.rank << ',' << (primary.offered_sides!=0) << ',' << run.restored << ','
+            << std::max<Time>(0,primary.opened_at) << ',' << primary.queued_at << ','
+            << primary.program_started_at << ',' << end << ',' << primary.deadline << ',' << outcome << '\n';
+        primary.program_reported=true;
+    }
+
+    void save_pending_primary_work() {
+        for (int index=0;index<static_cast<int>(allocations.size());++index) {
+            auto& run=allocations[index];
+            for (auto& primary:run.primary) save_primary_work(index,primary,schedule.horizon,"horizon");
+            if (run.ranked_batch)
+                for (auto& [position,primary]:run.ranked_batch->reviews)
+                    save_primary_work(index,primary,schedule.horizon,"horizon");
+        }
     }
 
     void save_primary_rank_outcomes() {
@@ -8009,6 +8045,7 @@ private:
         auto& o=a.ranks[j];
         auto& primary=*active;
         const int side=primary.side;
+        save_primary_work(index,primary,now,"program_reply");
         release_primary_team(primary);
         const auto program_agrees=[&](int offered) {
             return o.program_decision>=0 ? o.program_decision!=0 : modeled_program_call(index,o,primary,offered,now);
@@ -8955,6 +8992,11 @@ int main(int argc,char** argv) {
         if (std::filesystem::exists(schedule_folder/"trace_primary_program_starts")) {
             output.open(output.primary_program_starts,"primary_program_starts.csv");
             output.primary_program_starts << "scenario,donor,match,program,rank,offer_opened,review_started,deadline\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_primary_program_work")) {
+            output.open(output.primary_program_work,"primary_program_work.csv");
+            output.primary_program_work << "scenario,donor,match,program,rank,ranked_batch,restored,offer_opened,"
+                << "queued,review_started,program_ended,deadline,outcome\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
             auto config=read(schedule_folder,"trace_original_rank_head.tsv");
