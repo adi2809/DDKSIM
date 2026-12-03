@@ -802,6 +802,35 @@ def check_original_rank_head(binary, fixture, work, policies):
         assert result.returncode == 1 and "one positive rank limit" in result.stderr, result
 
 
+def check_rank_typing(binary, fixture, work, policies):
+    schedule = work/"rank_typing_input"
+    copytree(fixture, schedule)
+    (schedule/"trace_original_rank_head.tsv").write_text("10\n")
+    # The first candidate has a sampled zero mismatch. Another opening candidate is excluded.
+    antigens = schedule/"antigens.bin"
+    flags = bytearray(antigens.read_bytes())
+    flags[0], flags[1], flags[3] = 6, 0, 1
+    antigens.write_bytes(flags)
+    before = work/"rank_typing_baseline"
+    result = run(binary, schedule, policies, before)
+    assert result.returncode == 0, result.stderr
+    typing = schedule/"kidney_rank_typing.tsv"
+    inputs = ("donor 0 1 0 1 0 1 0\nregistration 0 2 0 2 0 2 0\n"
+              "registration 1 1 0 1 0 1 0\nregistration 3 1 0 1 0 1 0\n")
+    typing.write_text(inputs)
+    after = work/"rank_typing_treatment"
+    result = run(binary, schedule, policies, after)
+    assert result.returncode == 0, result.stderr
+    for folder, expected in ((before, [("0", "1"), ("1", "0")]),
+                             (after, [("1", "1"), ("0", "0")])):
+        head = [(row["listing"], row["zero_abdr"]) for row in rows(folder/"original_rank_head.csv")
+                if row["listing"] in ("0", "1", "3")]
+        assert head == expected, head
+    typing.write_text(inputs + "registration 1 1 0 1 0 1 0\n")
+    result = run(binary, schedule, policies, work/"duplicate_rank_typing")
+    assert result.returncode == 1 and "duplicate kidney rank typing row" in result.stderr, result
+
+
 def check_opening_epts(binary, fixture, work, policies):
     schedule = work/"opening_epts_input"
     copytree(fixture, schedule)
@@ -898,6 +927,7 @@ def main():
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_rank_program_odds(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
+        check_rank_typing(binary, fixture, work, ordinary_policies)
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         check_group_after_mate_placement(binary, fixture, work, ordinary_policies)

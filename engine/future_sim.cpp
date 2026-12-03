@@ -4,6 +4,7 @@
 #include "donor_interest.h"
 #include "initial_reply_clock.h"
 #include "kidney_offer_filters.h"
+#include "kidney_rank_typing.h"
 #include "program_ranges.h"
 #include "live_heart.h"
 #include "live_lung.h"
@@ -242,6 +243,7 @@ struct RankOddsByQuality {
 };
 
 struct Schedule {
+    std::optional<KidneyRankTyping> kidney_rank_typing;
     ForecastStart forecast;
     ClinicalResponses clinical;
     DonorInterest donor_interest, donor_program_proceed;
@@ -1641,6 +1643,10 @@ struct Schedule {
                     throw std::runtime_error("Invalid generated donor typing");
                 arrivals[donor].typing_profile=profile;
             }
+        }
+        if (std::filesystem::exists(path/"kidney_rank_typing.tsv")) {
+            auto typing=read(path,"kidney_rank_typing.tsv");
+            kidney_rank_typing.emplace(typing,arrivals.size(),restored_count(),listings.size());
         }
         recorded_kidney_weights=std::filesystem::exists(path/"arrival_kidney_weights.tsv");
         if (recorded_kidney_weights) {
@@ -3203,6 +3209,12 @@ private:
         if (supplied>=0) return data.antigen_row(supplied);
         const auto& arrival=schedule.arrivals[donor_id(run)];
         return data.antigen_row(arrival.typing_profile>=0 ? arrival.typing_profile : arrival.profile);
+    }
+    std::uint8_t kidney_rank_antigens(int run,const std::uint8_t* flags,int listing,int profile) const {
+        const auto original=data.antigen_at(flags,profile);
+        if (!schedule.kidney_rank_typing || allocations[run].typing_profile>=0 || registrations[listing].replaced_profile>=0)
+            return original;
+        return schedule.kidney_rank_typing->apply(donor_id(run),listing,original);
     }
     int sides(int run) const {
         const int released=allocations[run].released_sides;
@@ -6007,7 +6019,7 @@ private:
                 const int refused=refused_sides(listing.person);
                 if (refused && (run.en_bloc || !(match_sides&~refused))) continue;
                 int profile=current_profile(i);
-                auto hla=data.antigen_at(flags,profile);
+                auto hla=kidney_rank_antigens(index,flags,i,profile);
                 const bool zero=hla&2;
                 const char matched=compatibility[zero];
                 if (matched=='X' || (hla&17) || (!rank_held && people[listing.person].busy()) || schedule.pancreas_only(i) ||
@@ -6096,7 +6108,7 @@ private:
                     ranked.filter_exclusions});
                 if (position<=rank_head_limit) {
                     const char* score=reported_cpra(ranked.listing) ? "documented" : "profile";
-                    const bool zero=data.antigen_at(flags,current_profile(ranked.listing))&2;
+                    const bool zero=kidney_rank_antigens(index,flags,ranked.listing,current_profile(ranked.listing))&2;
                     out.original_rank_head << policy.name << ',' << index << ',' << now << ',' << position << ','
                         << person(ranked.listing) << ',' << ranked.listing << ',' << 1+(&group-ranking.data())
                         << ',' << ranking_kdpi << ',' << kidney_cpra(ranked.listing,candidate(ranked.listing))
