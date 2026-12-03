@@ -277,6 +277,7 @@ struct Schedule {
         return group==primary_clamp_odds.end() ? primary_clamp_odds.back() : *group;
     }
     int primary_program_teams = 0;
+    bool shared_program_teams = false;
     Time primary_review_start_delay = 0;
     bool group_provisional_refusals=false;
     bool reuse_program_refusal_screen=false;
@@ -870,6 +871,9 @@ struct Schedule {
             if (!(input>>primary_program_teams) || primary_program_teams<1 || !(input>>std::ws).eof())
                 throw std::runtime_error("Primary program teams require one positive integer");
         }
+        shared_program_teams=std::filesystem::exists(path/"shared_program_teams");
+        if (shared_program_teams && !primary_program_teams)
+            throw std::runtime_error("Shared program teams require primary program teams");
         if (std::filesystem::exists(path/"primary_review_start_delay.tsv")) {
             auto input=read(path,"primary_review_start_delay.tsv");
             if (!(input>>primary_review_start_delay) || primary_review_start_delay<0 || !(input>>std::ws).eof())
@@ -3111,8 +3115,8 @@ public:
                 case Kind::waiting_time_transfer: apply_waiting_time_transfer(schedule.waiting_time_transfers[e.owner]); break;
                 case Kind::day_end: save_day(); break;
                 case Kind::kidney_inventory_snapshot: save_kidney_inventory(); break;
-                case Kind::team_available: --programs[e.owner].teams; review(e.owner); break;
-                case Kind::primary_dispatch: dispatch_primary_reviews(e.owner); break;
+                case Kind::team_available: --programs[e.owner].teams; dispatch_program_work(e.owner); break;
+                case Kind::primary_dispatch: dispatch_program_work(e.owner,true); break;
                 case Kind::restore_market: restore_market(); break;
                 case Kind::donor_arrival: open_run(e.owner); break;
                 case Kind::recovery_damage: apply_recovery_damage(e.owner); break;
@@ -4315,7 +4319,7 @@ private:
                     throw std::runtime_error("Outstanding notices need a distinct queue order within each center");
             }
             for (const auto& notice:notices) programs[center].queue.emplace_back(notice.run,notice.position);
-            review(center);
+            dispatch_program_work(center);
         }
         if (schedule.forecast.has_offer() && schedule.forecast.next_notification<0 && schedule.outreach_continuation.empty())
             reschedule(0,now+policy.cadence);
@@ -6865,7 +6869,7 @@ private:
         trace_initial_contact(index,contact,false);
         add(deadline,Kind::initial_deadline,index,contact);
         programs[center].queue.emplace_back(index,contact);
-        review(center);
+        dispatch_program_work(center);
     }
 
     bool handle_single_priority_notice(int index,int position) {
@@ -7171,11 +7175,21 @@ private:
         return noticed_at<schedule.arrivals[index].clamp ? factor->pre_clamp : factor->post_clamp;
     }
 
+    bool shared_team_available(int center) const {
+        return !schedule.shared_program_teams ||
+            programs[center].teams < schedule.primary_program_teams-primary_programs[center].active;
+    }
+
+    void dispatch_program_work(int center,bool primary=false) {
+        if (primary || schedule.shared_program_teams) dispatch_primary_reviews(center);
+        if (!primary || schedule.shared_program_teams) review(center);
+    }
+
     void review(int center) {
         auto& program=programs[center];
         auto effect=schedule.center_interest_odds.find(center);
         double center_multiplier=effect==schedule.center_interest_odds.end() ? 1 : effect->second;
-        while (program.teams<policy.teams && !program.queue.empty()) {
+        while (program.teams<policy.teams && !program.queue.empty() && shared_team_available(center)) {
             auto [run,position,rescue_wave]=program.queue.front();
             program.queue.pop_front();
             auto& a=allocations[run];
@@ -7555,7 +7569,7 @@ private:
             run.centers.insert(center);
             programs[center].queue.push_back({index,job,state.waves});
         }
-        for (const auto& [center,job]:centers) review(center);
+        for (const auto& [center,job]:centers) dispatch_program_work(center);
         add(state.deadline,Kind::rescue_settle,index,state.waves);
     }
 
@@ -8150,7 +8164,7 @@ private:
         if (!deadline_scheduled) add(primary.deadline,Kind::primary_deadline,index,position);
         const int center=candidate(run.ranks[position].listing).center;
         primary_programs[center].queue.push_back({index,position});
-        dispatch_primary_reviews(center);
+        dispatch_program_work(center,true);
     }
 
     void occupy_primary_team(int index,int side) {
@@ -8165,7 +8179,7 @@ private:
 
     void dispatch_primary_reviews(int center) {
         auto& program=primary_programs[center];
-        while (program.active<schedule.primary_program_teams && !program.queue.empty()) {
+        while (program.active<schedule.primary_program_teams && !program.queue.empty() && shared_team_available(center)) {
             const auto job=program.queue.front();
             program.queue.pop_front();
             auto& run=allocations[job.run];
@@ -8195,7 +8209,8 @@ private:
         primary.reviewing_program=-1;
         auto& program=primary_programs[center];
         --program.active;
-        if (!program.queue.empty()) add(now,Kind::primary_dispatch,center);
+        if (!program.queue.empty() || (schedule.shared_program_teams && !programs[center].queue.empty()))
+            add(now,Kind::primary_dispatch,center);
     }
 
     void schedule_program_reply(int index,int position,PrimaryOffer& primary,bool deadline_scheduled) {

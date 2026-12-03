@@ -531,6 +531,36 @@ def check_primary_program_teams(binary, fixture, work, policies):
     result = run(binary, schedule, policies, work/"opening_queue_without_capacity")
     assert result.returncode == 1 and "requires primary program teams" in result.stderr, result
 
+    shared = schedule/"shared_program_teams"
+    shared.touch()
+    result = run(binary, schedule, policies, work/"shared_without_capacity")
+    assert result.returncode == 1 and "Shared program teams require primary program teams" in result.stderr, result
+
+    (schedule/"primary_program_teams.tsv").write_text("1\n")
+    (schedule/"active_allocations.tsv").write_text("2\n")
+    (schedule/"arrivals.tsv").write_text("0\t-60\t120\n0\t-50\t18\n0\t1\t60\n")
+    (active[1]/"allocation.tsv").write_text("-1\t-1\t1\t0\t-1\t700\t0\t0\t5\t-1\t0\t0\n")
+    (schedule/"trace_initial_contacts").touch()
+    output = work/"shared_primary_delays_intake"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    contact = [row for row in rows(output/"initial_contacts.csv") if row["donor"] == "2" and row["center"] == "0"]
+    sent = [int(row["second"]) for row in contact if row["event"] == "notice"]
+    served = [int(row["second"]) for row in contact if row["event"] == "review_started"]
+    review, = [row for row in rows(output/"primary_program_work.csv") if row["donor"] == "1"]
+    assert (review["offer_opened"], review["review_started"]) == ("5", "12"), review
+    assert sent and min(sent) < 5 and served and min(served) == 24, contact
+
+    (schedule/"arrivals.tsv").write_text("0\t-60\t120\n0\t-50\t18\n")
+    (schedule/"occupied_teams.tsv").write_text("0\t30\n")
+    for stop, started in ((700, "30"), (20, "-1")):
+        (active[1]/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t{stop}\t0\t0\t0\t-1\t0\t0\n")
+        output = work/f"shared_intake_delays_primary_{stop}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        review, = [row for row in rows(output/"primary_program_work.csv") if row["donor"] == "1"]
+        assert (review["review_started"], review["deadline"]) == (started, str(stop)), review
+
 def check_primary_clamp_odds(binary, fixture, work, policies):
     schedule = work/"primary_clamp_input"
     copytree(fixture, schedule)
