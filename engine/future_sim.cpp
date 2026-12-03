@@ -244,7 +244,7 @@ struct RankOddsByQuality {
 struct Schedule {
     ForecastStart forecast;
     ClinicalResponses clinical;
-    DonorInterest donor_interest;
+    DonorInterest donor_interest, donor_program_proceed;
     ProgramRanges program_ranges;
     std::optional<std::array<std::array<int,samples>,range_reach_size_limits.size()+1>> range_refusal_reach;
     std::vector<RestoredAllocation> active_allocations;
@@ -391,7 +391,8 @@ struct Schedule {
     std::unordered_set<int> return_listings;
 
     Schedule(const Path& path, const Library& data)
-        : forecast(path),clinical(path,data.center_location.size()),donor_interest(path),program_ranges(path),
+        : forecast(path),clinical(path,data.center_location.size()),donor_interest(path),
+          donor_program_proceed(path,"donor_program_proceed.tsv"),program_ranges(path),
           initial_reply_clock(path,data.center_location.size()),post_acceptance_clock(path) {
         if (std::filesystem::exists(path/"early_opening.tsv")) {
             auto input=read(path,"early_opening.tsv");
@@ -2605,7 +2606,7 @@ struct Allocation : AllocationCounts {
     int source_donor = -1, released_sides = 0, previous_run = -1, edition = 0;
     int typing_profile = -1;
     std::array<int,2> released_runs{-1,-1};
-    double donor_interest_odds = 1;
+    double donor_interest_odds = 1, donor_program_odds = 1;
     bool finished = false, release_fixed = false, restored = false, en_bloc = false, restored_pair_hold = false;
     bool early_opening_scheduled = false;
     Time early_opening_at = -1;
@@ -4240,6 +4241,8 @@ private:
             throw std::runtime_error("The starting en bloc match conflicts with the donor's weight");
         a.donor_interest_odds=run==original ? schedule.donor_interest.draw_odds(donor(run),key(run,0,92)) :
             allocations[original].donor_interest_odds;
+        a.donor_program_odds=run==original ? schedule.donor_program_proceed.draw_odds(d,key(run,0,93)) :
+            allocations[original].donor_program_odds;
         a.opened_at=supplied.match_started.value_or(schedule.arrivals[original].arrival);
         if (supplied.release_hospital_profile>=0) {
             if (static_cast<std::size_t>(supplied.release_hospital_profile)>=data.candidates.size())
@@ -4595,6 +4598,7 @@ private:
         const auto& d=donor(index);
         run.opened_at=now;
         run.donor_interest_odds=schedule.donor_interest.draw_odds(d,key(index,0,92));
+        run.donor_program_odds=schedule.donor_program_proceed.draw_odds(d,key(index,0,93));
         run.ready=std::max(now,arrival.information_ready.value_or(arrival.clamp-policy.info_lead));
         run.expiry=std::min(now+policy.max_elapsed,arrival.clamp+policy.max_cold);
         if (policy.kidney_rescue!=KidneyRescuePolicy::native) {
@@ -8167,6 +8171,8 @@ private:
         if (!as_recorded && (a.difficult_sides & (pair ? 3 : 1<<side)))
             adjustment*=primary.difficulty_odds.value_or(policy.hard_odds);
         chance=odds(chance,adjustment);
+        if (a.donor_program_odds!=1 && !pair && !o.out_of_sequence && o.combined==CompanionOrgan::none)
+            chance=odds(chance,a.donor_program_odds);
         if (!schedule.primary_clamp_odds.empty()) {
             const Time clamp=schedule.arrivals[donor_id(index)].clamp;
             const Time cold=std::max<Time>(0,reply_at-clamp);
@@ -8208,7 +8214,8 @@ private:
             adjustment*=std::max(by_phase[0],by_phase[1]);
         }
         if (!std::isfinite(adjustment)) return false;
-        const double base_chance=odds(base_program_call_probability(index,offer),adjustment);
+        double base_chance=odds(base_program_call_probability(index,offer),adjustment);
+        if (run.donor_program_odds!=1) base_chance=odds(base_chance,run.donor_program_odds);
         const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
             odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
         if (draw(offer_key(index,offer,105))<chance) return false;
@@ -8717,6 +8724,7 @@ private:
         released.opened_at=released.ready=now;
         released.expiry=source.expiry;
         released.donor_interest_odds=source.donor_interest_odds;
+        released.donor_program_odds=source.donor_program_odds;
         released.difficult_sides=source.difficult_sides & released_sides;
         for (int side=0;side<2;++side) {
             if (released_sides & (1<<side)) released.slots[side]=Slot::open;

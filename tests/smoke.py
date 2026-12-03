@@ -545,6 +545,40 @@ def check_reused_program_refusal_screen(binary, fixture, work, policies):
     assert placement["matched_rank"]=="3", placement
 
 
+def check_donor_program_proceed(binary, fixture, work, policies):
+    schedule = work/"donor_program_proceed_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t3\n")
+    (schedule/"arrival_information_ready.tsv").write_text("0\t100\n")
+    (schedule/"trace_initial_responses").touch()
+    (schedule/"trace_final_responses").touch()
+    (schedule/"group_provisional_refusals").touch()
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join("\t".join([*line.split()[:-2], "1", ".5"]) + "\n"
+                                 for line in decisions.read_text().splitlines()))
+    weights = schedule/"donor_program_proceed.tsv"
+    cells = list(product(range(4), range(2), range(24)))
+    for name, odds in (("no_model", None), ("neutral", 1), ("low", 1e-12), ("high", 1e12)):
+        if odds is not None:
+            weights.write_text("".join(f"{quality}\t{dcd}\t{node}\t{(node+1)/24:.17g}\t{odds:.17g}\n"
+                                       for quality, dcd, node in cells))
+        output = work/f"donor_program_{name}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        if name == "neutral":
+            for file in ("donors.csv", "transplants.csv", "initial_responses.csv", "final_responses.csv"):
+                assert (output/file).read_bytes() == (work/"donor_program_no_model"/file).read_bytes(), file
+        elif name == "low":
+            assert not rows(output/"transplants.csv")
+            assert any(row["event"] == "yes" for row in rows(output/"initial_responses.csv"))
+        elif name == "high":
+            assert {row["side"] for row in rows(output/"transplants.csv")} == {"left", "right"}
+            assert all(row["event"] != "grouped_no" for row in rows(output/"final_responses.csv"))
+    weights.write_text("0 0 0 .5 1\n")
+    result = run(binary, schedule, policies, work/"invalid_donor_program_odds")
+    assert result.returncode == 1 and "donor_program_proceed.tsv" in result.stderr, result
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -662,6 +696,7 @@ def main():
         check_rank_program_odds(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
+        check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr

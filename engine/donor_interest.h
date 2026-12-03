@@ -9,9 +9,9 @@ class DonorInterest {
     bool enabled = false;
 
 public:
-    explicit DonorInterest(const Path& folder) {
-        if (!std::filesystem::exists(folder/"donor_interest.tsv")) return;
-        auto source=read(folder,"donor_interest.tsv");
+    explicit DonorInterest(const Path& folder,const char* filename="donor_interest.tsv") {
+        if (!std::filesystem::exists(folder/filename)) return;
+        auto source=read(folder,filename);
         for (int quality=0;quality<static_cast<int>(fitted.size());++quality) {
             for (int dcd=0;dcd<2;++dcd) {
                 double previous=0;
@@ -22,14 +22,14 @@ public:
                         observed_quality!=quality || observed_dcd!=dcd || node!=i ||
                         !std::isfinite(point.cumulative) || point.cumulative<previous || point.cumulative>1 ||
                         !std::isfinite(point.odds) || point.odds<=0)
-                        throw std::runtime_error("Malformed shared donor interest model");
+                        throw std::runtime_error(std::string("Malformed shared donor odds in ")+filename);
                     previous=point.cumulative;
                 }
-                if (previous!=1) throw std::runtime_error("Shared donor interest probabilities must sum to one");
+                if (previous!=1) throw std::runtime_error(std::string("Shared donor probabilities must sum to one in ")+filename);
             }
         }
         std::string extra;
-        if (source>>extra) throw std::runtime_error("Unexpected extra shared donor interest parameters");
+        if (source>>extra) throw std::runtime_error(std::string("Unexpected extra shared donor parameters in ")+filename);
         enabled=true;
     }
 
