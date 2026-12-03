@@ -291,7 +291,11 @@ struct Schedule {
     std::vector<std::array<OutreachRange,samples>> outreach_ranges;
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
-    struct PriorityNoticeWindow { Time start_cold, end_cold, spacing; bool single_candidate; };
+    struct PriorityNoticeWindow {
+        enum class Mode { wave, single, anchored };
+        Time start_cold, end_cold, spacing;
+        Mode mode;
+    };
     std::optional<PriorityNoticeWindow> priority_notice_window;
     bool outreach_sequence = false;
     bool outreach_program_intervals = false;
@@ -636,16 +640,20 @@ struct Schedule {
         }
         const bool single_priority_notice=std::filesystem::exists(path/"priority_single_notice.tsv");
         const bool advance_notice_waves=std::filesystem::exists(path/"priority_notice_window.tsv");
-        if (single_priority_notice && advance_notice_waves)
+        const bool anchor_notice_waves=std::filesystem::exists(path/"priority_anchored_notice.tsv");
+        if (static_cast<int>(single_priority_notice)+advance_notice_waves+anchor_notice_waves>1)
             throw std::runtime_error("Choose one priority notice mode");
-        if (single_priority_notice || advance_notice_waves) {
-            auto input=read(path,single_priority_notice ? "priority_single_notice.tsv" : "priority_notice_window.tsv");
+        if (single_priority_notice || advance_notice_waves || anchor_notice_waves) {
+            auto input=read(path,single_priority_notice ? "priority_single_notice.tsv" :
+                            anchor_notice_waves ? "priority_anchored_notice.tsv" : "priority_notice_window.tsv");
             PriorityNoticeWindow window{};
+            const Time minimum_start=anchor_notice_waves ? -continuation_window : 0;
             if (!(input>>window.start_cold>>window.end_cold>>window.spacing) || !(input>>std::ws).eof() ||
-                window.start_cold<0 || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
+                window.start_cold<minimum_start || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
                 window.spacing<0 || window.spacing>continuation_window)
                 throw std::runtime_error("Invalid priority notice window");
-            window.single_candidate=single_priority_notice;
+            window.mode=single_priority_notice ? PriorityNoticeWindow::Mode::single :
+                anchor_notice_waves ? PriorityNoticeWindow::Mode::anchored : PriorityNoticeWindow::Mode::wave;
             priority_notice_window=window;
         }
         outreach_sequence=std::filesystem::exists(path/"outreach_sequence.tsv");
@@ -2614,6 +2622,7 @@ struct Allocation : AllocationCounts {
     Time expiry = 0, ready = 0;
     Time opened_at = 0;
     Time release_at = -1;
+    Time release_anchor = -1;
     Time last_notice_wave_at = -1;
     Time last_single_notice_at = -1, priority_notice_wake = -1;
     int source_donor = -1, released_sides = 0, previous_run = -1, edition = 0;
@@ -6429,10 +6438,14 @@ private:
     void reschedule(int index, Time earliest, WaveTiming timing=WaveTiming::planned) {
         auto& run=allocations[index];
         if (run.rescue) return;
+        using Mode=Schedule::PriorityNoticeWindow::Mode;
+        const auto& window=schedule.priority_notice_window;
+        const bool anchored=window && window->mode==Mode::anchored && run.waves>0 &&
+            !run.restored && run.source_donor<0 && !run.en_bloc;
         bool move_earlier=false;
         if (timing==WaveTiming::priority && !run.release_fixed && earliest<run.release_at) {
             move_earlier=!schedule.outreach_continuation.empty();
-            if (const auto& window=schedule.priority_notice_window; window && !window->single_candidate) {
+            if (window && (window->mode==Mode::wave || anchored)) {
                 const Time clamp=schedule.arrivals[donor_id(index)].clamp;
                 const Time spaced=std::max(earliest,run.last_notice_wave_at<0 ? earliest : run.last_notice_wave_at+window->spacing);
                 move_earlier=earliest>=clamp+window->start_cold && spaced<clamp+window->end_cold && spaced<run.release_at;
@@ -6440,6 +6453,7 @@ private:
             }
         }
         if ((run.release_at>=0 && !move_earlier) || earliest>=run.expiry || run.cursor>=run.ranks.size()) return;
+        if (anchored && move_earlier && run.release_anchor<0) run.release_anchor=run.release_at;
         run.release_at=earliest;
         run.release_fixed=timing==WaveTiming::restored;
         add(earliest,Kind::release,index,++run.release_token);
@@ -6760,7 +6774,7 @@ private:
 
     bool handle_single_priority_notice(int index,int position) {
         const auto& window=schedule.priority_notice_window;
-        if (!window || !window->single_candidate) return false;
+        if (!window || window->mode!=Schedule::PriorityNoticeWindow::Mode::single) return false;
         auto& run=allocations[index];
         auto& row=run.ranks[position];
         if (!run.waves || run.restored || run.source_donor>=0 || run.en_bloc || run.release_fixed ||
@@ -6894,10 +6908,16 @@ private:
 
     void release(int index,bool early=false) {
         auto& run=allocations[index];
-        if (run.combined_blocks_kidney || run.sides_waiting_for_candidate_updates) return;
+        const Time wave_clock=early || run.release_anchor<0 ? now : run.release_anchor;
+        if (wave_clock==now && (run.combined_blocks_kidney || run.sides_waiting_for_candidate_updates)) return;
         if (!early) {
             run.release_at=-1;
             run.release_fixed=false;
+            run.release_anchor=-1;
+        }
+        if (run.combined_blocks_kidney || run.sides_waiting_for_candidate_updates) {
+            reschedule(index,wave_clock);
+            return;
         }
         int open=open_offer_units(run);
         bool priority_needs_notice=false;
@@ -6918,7 +6938,10 @@ private:
         bool first_followup=schedule.outreach_sequence && run.waves==1 && !run.restored;
         priority_needs_notice=priority_needs_notice || first_followup;
         if (open==0 || (!early && !priority_needs_notice && limits_provisional_interest() &&
-                        enough_interested_candidates(run,open))) return;
+                        enough_interested_candidates(run,open))) {
+            if (wave_clock>now) reschedule(index,wave_clock);
+            return;
+        }
         std::map<int,std::vector<int>> group;
         int wave_number=run.waves+run.restored;
         int budget=wave_number==0 ? policy.first_centers : policy.later_centers;
@@ -6930,7 +6953,7 @@ private:
             budget=policy.early_opening->programs;
             candidate_limit=policy.early_opening->candidates;
         } else if (!schedule.outreach.empty()) {
-            int phase=wave_number==0 ? 0 : 1+(now-run.opened_at>=late_outreach_wave);
+            int phase=wave_number==0 ? 0 : 1+(wave_clock-run.opened_at>=late_outreach_wave);
             int cell=donor(index).dcd*outreach_phases+phase;
             const auto& wave=schedule.outreach[cell];
             auto draw_key=mix(allocation_key(index,wave_number,184));
@@ -7008,9 +7031,9 @@ private:
             out.early_opening << policy.name << ',' << donor_id(index) << ',' << now << ',' << now-clamp
                 << ',' << open << ',' << group.size() << ',' << offered << '\n';
         } else if (schedule.outreach_continuation.empty()) {
-            reschedule(index,now+gap);
+            reschedule(index,wave_clock+gap);
         } else if (offered) {
-            Time elapsed=now-run.opened_at;
+            Time elapsed=wave_clock-run.opened_at;
             int phase=wave_number==0 ? 0 : 1+static_cast<int>(std::upper_bound(
                 continuation_edges.begin(),continuation_edges.end(),elapsed)-continuation_edges.begin());
             int stages=continuation_groups;
@@ -7026,7 +7049,7 @@ private:
             const auto& continuation=schedule.outreach_continuation[cell];
             Time next_gap=continuation.gaps[mix(allocation_key(index,wave_number,185))%samples];
             if (elapsed+next_gap<continuation_window && draw(allocation_key(index,wave_number,186))<continuation.probability)
-                reschedule(index,now+next_gap);
+                reschedule(index,wave_clock+next_gap);
         }
         advance(index);
     }

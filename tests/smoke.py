@@ -157,7 +157,7 @@ def check_priority_notice(binary, fixture, work, policies):
     fields[7] = "1"
     policy.write_text("\t".join(fields) + "\n")
 
-    for mode in ("priority_notice_window.tsv", "priority_single_notice.tsv"):
+    for mode in ("priority_notice_window.tsv", "priority_single_notice.tsv", "priority_anchored_notice.tsv"):
         window = schedule/mode
         window.write_text("0 100 0\n")
         for next_notice in (-1, 30):
@@ -217,6 +217,19 @@ def check_single_priority_notice(binary, fixture, work, policies):
     (schedule/"priority_notice_window.tsv").write_text("0 30 0\n")
     result = run(binary,schedule,policy,work/"incompatible_priority_modes")
     assert result.returncode == 1 and "Choose one priority notice mode" in result.stderr, result
+
+    window.unlink()
+    (schedule/"priority_notice_window.tsv").unlink()
+    (schedule/"arrival_information_ready.tsv").write_text("0 100\n")
+    (schedule/"priority_anchored_notice.tsv").write_text("-120 -30 25\n")
+    output = work/"anchored_priority_wave"
+    result = run(binary,schedule,policy,output)
+    assert result.returncode == 0, result.stderr
+    notices = [(int(row["second"]), int(row["rank"])) for row in rows(output/"initial_responses.csv")
+               if row["event"] == "notice"]
+    assert notices == [(100,1),(125,2),(460,3)], notices
+    donor, = rows(output/"donors.csv")
+    assert donor["notice_waves"] == "3", donor
 
 
 def check_original_list_closure(binary, fixture, work, policies):
