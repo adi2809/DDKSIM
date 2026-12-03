@@ -110,6 +110,11 @@ struct KidneyReturn {
 };
 using EPTSPriority = std::unordered_map<int,std::vector<std::pair<Time,bool>>>;
 enum class PairSplit { keep_together, retain_left, retain_right, release_both };
+struct EarlyOpening {
+    double minimum_kdpi;
+    Time cold_seconds;
+    int programs, candidates;
+};
 struct Scenario {
     std::string name;
     int first_centers, later_centers, wave_max, cadence, review, teams, provisional_target;
@@ -124,6 +129,7 @@ struct Scenario {
     KidneyRescuePolicy kidney_rescue = KidneyRescuePolicy::native;
     int unaccepted_kidney_update_seconds = 0;
     double released_kidney_assistance_probability = 0.;
+    std::optional<EarlyOpening> early_opening;
 };
 
 struct BackupWithdrawals {
@@ -231,6 +237,7 @@ struct Schedule {
     std::vector<RestoredAllocation> active_allocations;
     std::vector<std::pair<int,Time>> occupied_teams;
     std::map<int,double> center_interest_odds;
+    std::map<std::string,EarlyOpening> early_opening;
     std::vector<std::array<ProgramProxyCell,16>> program_proxy;
     int program_proxy_groups=1;
     bool program_proxy_by_rank=false;
@@ -365,6 +372,20 @@ struct Schedule {
     Schedule(const Path& path, const Library& data)
         : forecast(path),clinical(path,data.center_location.size()),donor_interest(path),program_ranges(path),
           initial_reply_clock(path,data.center_location.size()),post_acceptance_clock(path) {
+        if (std::filesystem::exists(path/"early_opening.tsv")) {
+            auto input=read(path,"early_opening.tsv");
+            std::string name;
+            EarlyOpening opening{};
+            while ((input>>std::ws) && !input.eof()) {
+                if (!(input>>name>>opening.minimum_kdpi>>opening.cold_seconds>>opening.programs>>opening.candidates) ||
+                    !std::isfinite(opening.minimum_kdpi) || opening.minimum_kdpi<0 || opening.minimum_kdpi>100 ||
+                    opening.cold_seconds<0 || opening.cold_seconds>max_market_days*static_cast<Time>(day) ||
+                    opening.programs<1 || opening.candidates<1 ||
+                    !early_opening.emplace(name,opening).second)
+                    throw std::runtime_error("Invalid early opening schedule");
+            }
+            if (early_opening.empty()) throw std::runtime_error("Missing early opening settings");
+        }
         if (std::filesystem::exists(path/"generated_medical_urgency.tsv")) {
             auto input=read(path,"generated_medical_urgency.tsv");
             auto& rates=generated_medical_urgency.emplace();
@@ -2482,6 +2503,8 @@ struct Allocation : AllocationCounts {
     std::array<int,2> released_runs{-1,-1};
     double donor_interest_odds = 1;
     bool finished = false, release_fixed = false, restored = false, en_bloc = false, restored_pair_hold = false;
+    bool early_opening_scheduled = false;
+    Time early_opening_at = -1;
     bool organ_center_assisted = false, organ_center_pending = false;
     int released_assisted_sides = 0;
     MatchUpdate match_update=MatchUpdate::none;
@@ -2578,7 +2601,7 @@ struct Output {
     std::vector<Time> kidney_inventory_times;
     std::ofstream notice_progress, placed_notice_order, first_acceptance_frontier;
     std::ofstream out_of_sequence_consideration;
-    std::ofstream recovery_damage, rescue_donors;
+    std::ofstream recovery_damage, rescue_donors, early_opening;
     std::ofstream medical_activity;
     std::ofstream kidney_weights;
     std::ofstream kidney_returns, waiting_transfers;
@@ -6000,6 +6023,16 @@ private:
         if (schedule_expiration) add(run.expiry,Kind::expire,index);
         add(std::max(now,run.ready),Kind::ready,index);
         reschedule(index,now);
+        if (policy.early_opening && !run.early_opening_scheduled && !run.restored &&
+            run.source_donor<0 && !run.en_bloc && donor(index).kdpi>=policy.early_opening->minimum_kdpi) {
+            const Time clamp=schedule.arrivals[donor_id(index)].clamp;
+            const Time at=std::max({now,run.ready,clamp+policy.early_opening->cold_seconds});
+            if (at<run.expiry) {
+                run.early_opening_scheduled=true;
+                run.early_opening_at=at;
+                add(at,Kind::advance,index);
+            }
+        }
         if (!schedule_expiration || !schedule.out_of_sequence || run.restored || run.source_donor>=0 || run.en_bloc)
             return;
         const auto& scenario=*schedule.out_of_sequence;
@@ -6561,11 +6594,13 @@ private:
             add(now+scenario.retry_after,Kind::out_of_sequence_review,index);
     }
 
-    void release(int index) {
+    void release(int index,bool early=false) {
         auto& run=allocations[index];
         if (run.combined_blocks_kidney || run.sides_waiting_for_candidate_updates) return;
-        run.release_at=-1;
-        run.release_fixed=false;
+        if (!early) {
+            run.release_at=-1;
+            run.release_fixed=false;
+        }
         int open=open_offer_units(run);
         bool priority_needs_notice=false;
         if (!schedule.outreach_ranges.empty() && primary_capacity(index)) {
@@ -6582,7 +6617,7 @@ private:
         // including allocations that continued while programs were interested.
         bool first_followup=schedule.outreach_sequence && run.waves==1 && !run.restored;
         priority_needs_notice=priority_needs_notice || first_followup;
-        if (open==0 || (!priority_needs_notice && limits_provisional_interest() &&
+        if (open==0 || (!early && !priority_needs_notice && limits_provisional_interest() &&
                         enough_interested_candidates(run,open))) return;
         std::map<int,std::vector<int>> group;
         int wave_number=run.waves+run.restored;
@@ -6591,7 +6626,10 @@ private:
         int rank_span=0;
         const OutreachRange* positioned=nullptr;
         Time gap=policy.cadence;
-        if (!schedule.outreach.empty()) {
+        if (early) {
+            budget=policy.early_opening->programs;
+            candidate_limit=policy.early_opening->candidates;
+        } else if (!schedule.outreach.empty()) {
             int phase=wave_number==0 ? 0 : 1+(now-run.opened_at>=late_outreach_wave);
             int cell=donor(index).dcd*outreach_phases+phase;
             const auto& wave=schedule.outreach[cell];
@@ -6664,7 +6702,11 @@ private:
             run.noticed+=offered;
             for (auto& [center,rows]:group) send_notice(index,center,std::move(rows));
         }
-        if (schedule.outreach_continuation.empty()) {
+        if (early) {
+            const Time clamp=schedule.arrivals[donor_id(index)].clamp;
+            out.early_opening << policy.name << ',' << donor_id(index) << ',' << now << ',' << now-clamp
+                << ',' << open << ',' << group.size() << ',' << offered << '\n';
+        } else if (schedule.outreach_continuation.empty()) {
             reschedule(index,now+gap);
         } else if (offered) {
             Time elapsed=now-run.opened_at;
@@ -7209,6 +7251,12 @@ private:
         auto& a=allocations[index];
         if (a.rescue) {
             advance_rescue(index);
+            return;
+        }
+        if (a.early_opening_at>=0 && now>=a.early_opening_at && now<a.expiry &&
+            !a.combined_blocks_kidney && !a.sides_waiting_for_candidate_updates && open_offer_units(a)>0) {
+            a.early_opening_at=-1;
+            release(index,true);
             return;
         }
         if (a.combined_blocks_kidney || now>=a.expiry || !primary_capacity(index) ||
@@ -8559,7 +8607,10 @@ std::vector<Scenario> read_scenarios(const Path& path,const Library& library,con
             s.kidney_rescue=static_cast<KidneyRescuePolicy>(rescue);
         }
         if (!(row >> std::ws).eof()) throw std::runtime_error("Extra data in future policy row");
+        if (auto opening=schedule.early_opening.find(s.name);opening!=schedule.early_opening.end())
+            s.early_opening=opening->second;
         if (s.kidney_rescue!=KidneyRescuePolicy::native) {
+            if (s.early_opening) throw std::runtime_error("Early opening requires ordinary kidney allocation");
             const bool uses_save_rates= !rescue_center_limit(s.kidney_rescue) &&
                 s.kidney_rescue!=KidneyRescuePolicy::sequential;
             if ((uses_save_rates && !schedule.save_nonuse) || schedule.forecast.active() ||
@@ -8591,6 +8642,8 @@ std::vector<Scenario> read_scenarios(const Path& path,const Library& library,con
         policies.push_back(std::move(s));
     }
     if (!scenarios.eof() || policies.empty()) throw std::runtime_error("No complete simulation run");
+    for (const auto& [name,opening]:schedule.early_opening)
+        if (!names.contains(name)) throw std::runtime_error("Unknown early opening scenario: "+name);
     return policies;
 }
 
@@ -8652,6 +8705,14 @@ int main(int argc,char** argv) {
             output.open(output.out_of_sequence_consideration,"out_of_sequence_consideration.csv");
             output.out_of_sequence << "scenario,donor,second,rank,event,program,distance_nm,side,difficult,primary_without_initial_review,attempt\n";
             output.out_of_sequence_consideration << "scenario,donor,opened,kdpi_group,dcd,probability,scheduled\n";
+        }
+        if (schedule.range_refusal_reach) {
+            output.open(output.range_refusal_reach,"range_refusal_reach.csv");
+            output.range_refusal_reach << "scenario,donor,closed_notified,requested_unnotified,closed_unnotified,last_closed_rank\n";
+        }
+        if (!schedule.early_opening.empty()) {
+            output.open(output.early_opening,"early_opening.csv");
+            output.early_opening << "scenario,donor,second,cold_seconds,open_offer_units,programs,candidates\n";
         }
         if (schedule.range_refusal_reach) {
             output.open(output.range_refusal_reach,"range_refusal_reach.csv");

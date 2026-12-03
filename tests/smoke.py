@@ -335,6 +335,29 @@ def check_truncated_backup_rates(binary, fixture, work, policies):
     assert result.returncode == 1 and "Invalid backup withdrawal rate" in result.stderr, result
 
 
+def check_early_opening(binary, fixture, work, policies):
+    schedule = work/"early_opening_input"
+    copytree(fixture, schedule)
+    (schedule/"arrivals.tsv").write_text("0\t100\t103\n")
+    settings = policies.read_text().split()
+    settings[1] = "1"
+    settings[8] = "20"
+    policy = work/"early_opening_policy.tsv"
+    policy.write_text("\t".join(settings)+"\n")
+    baseline = work/"before_early_opening"
+    assert run(binary,schedule,policy,baseline).returncode == 0
+    (schedule/"early_opening.tsv").write_text("reference\t0\t2\t1\t1\n")
+    output = work/"with_early_opening"
+    result = run(binary,schedule,policy,output)
+    assert result.returncode == 0, result.stderr
+    wave, = rows(output/"early_opening.csv")
+    assert wave["second"] == "105" and wave["cold_seconds"] == "2", wave
+    assert wave["programs"] == "1" and wave["candidates"] == "1", wave
+    def prefix(folder):
+        return [event for event in rows(folder/"focal_events.csv") if int(event["time"])<105]
+    assert prefix(baseline) == prefix(output)
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -444,6 +467,7 @@ def main():
         check_information_and_review_start(binary, fixture, work, ordinary_policies)
         check_quality_specific_clamp_odds(binary, fixture, work, ordinary_policies)
         check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
+        check_early_opening(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
