@@ -137,6 +137,37 @@ def check_dual_transport(binary, fixture, work, policies):
         "1", "right", "220"), placement
 
 
+def check_completed_final_check(binary, fixture, work, policies):
+    schedule = work/"completed_check_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("10000\t-1\t4\n")
+    (schedule/"arrivals.tsv").write_text("0\t-60\t-20\n")
+    (schedule/"active_allocations.tsv").write_text("1\n")
+    (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
+    (schedule/"post_acceptance_clock.tsv").write_text("".join(
+        f"{band}\t{phase}\t20\t50\n" for band in range(4) for phase in range(4) for _ in range(128)))
+    active = schedule/"active_0"
+    active.mkdir()
+    (active/"allocation.tsv").write_text("-1\t-1\t0\t0\t-1\t700\t2\t1\t0\t-1\t0\t0\n")
+    (active/"index_ranks.tsv").write_text("0\t0\t4\n")
+    (active/"index_held.tsv").write_text("0\t0\t-5\n")
+    transport = active/"index_held_transport.tsv"
+    transport.write_text("0\t-45\t-18\t-10\t220\t1\n")
+
+    output = work/"completed_check"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    placement, = rows(output/"transplants.csv")
+    assert (placement["patient_acceptance_second"], placement["hospital_check_in_second"],
+            placement["final_check_second"], placement["absolute_second"]) == ("-45", "-10", "-5", "220"), placement
+
+    for label, surgery, outcome in (("failed", 220, 0), ("unknown", 220, -1), ("past_surgery", -2, 1)):
+        transport.write_text(f"0\t-45\t-18\t-10\t{surgery}\t{outcome}\n")
+        result = run(binary, schedule, policies, work/f"completed_check_{label}")
+        assert result.returncode == 1, result
+        assert "Held kidney transport" in result.stderr or "past held-kidney check" in result.stderr, result
+
+
 def check_opening_epts(binary, fixture, work, policies):
     schedule = work/"opening_epts_input"
     copytree(fixture, schedule)
@@ -217,6 +248,7 @@ def main():
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_dual_transport(binary, fixture, work, ordinary_policies)
+        check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)

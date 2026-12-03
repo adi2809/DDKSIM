@@ -263,7 +263,7 @@ struct RestoredAllocation {
             int occupied=open_sides|placed_sides|expired_sides;
             while (held_rows >> held_side) {
                 if (!(held_rows >> hold.listing >> hold.final_check) || held_side<0 || held_side>2 ||
-                    (en_bloc && held_side!=2) || hold.final_check<0)
+                    (en_bloc && held_side!=2))
                     throw std::runtime_error("Invalid held kidney in the index state");
                 auto entry=rank_by_entry.find({hold.listing,held_side==2 && !en_bloc});
                 hold.sides=offer_side_mask(held_side);
@@ -287,11 +287,16 @@ struct RestoredAllocation {
                     throw std::runtime_error("Invalid transport for a starting held kidney");
                 auto& hold=holds[held_side==2 ? 0 : held_side];
                 if (hold.sides!=offer_side_mask(held_side) || hold.transport ||
-                    trip.check_in>hold.final_check || trip.reperfusion<hold.final_check)
+                    trip.check_in>hold.final_check || trip.reperfusion<hold.final_check || trip.reperfusion<0)
                     throw std::runtime_error("Held kidney transport needs the matching side and ordered check-in and checks");
                 hold.transport=trip;
             }
             if (!trips.eof()) throw std::runtime_error("Malformed held kidney transport");
+        }
+        for (const auto& hold:holds) {
+            if (hold.listing>=0 && hold.final_check<0 &&
+                (!hold.transport || hold.transport->final_check_passes!=1))
+                throw std::runtime_error("A past held-kidney check needs documented passage and pending reperfusion");
         }
         if (std::filesystem::exists(folder/"index_open_kidney_locations.tsv")) {
             auto locations=read(folder,"index_open_kidney_locations.tsv");

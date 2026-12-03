@@ -4098,7 +4098,7 @@ private:
                 a.accepted_clocks[side]={trip.departure,trip.check_in,hold.final_check,current_profile(hold.listing),
                                          trip.final_check_passes};
                 if (hold.sides==3) a.accepted_clocks[1]=a.accepted_clocks[0];
-                add(hold.final_check,Kind::post_acceptance_check,run,hold.position);
+                if (hold.final_check>=now) add(hold.final_check,Kind::post_acceptance_check,run,hold.position);
                 add(trip.reperfusion,Kind::crossmatch_done,run,hold.position);
             } else {
                 add(hold.final_check,Kind::crossmatch_done,run,hold.position);
