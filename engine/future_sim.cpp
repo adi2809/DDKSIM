@@ -2381,7 +2381,15 @@ struct SplitLiverReview {
     bool hospital = false, hospital_started = false, remainder_assigned = false;
 };
 
+struct FirstAcceptanceFrontier {
+    std::array<int,static_cast<std::size_t>(RankReach::patient)+1> deepest_rank{};
+    int accepted_rank = 0;
+    int higher_provisional = 0, higher_primary = 0, higher_awaiting = 0, higher_unnotified = 0;
+    int higher_held_elsewhere = 0;
+};
+
 struct Allocation : AllocationCounts {
+    FirstAcceptanceFrontier first_acceptance_frontier;
     std::unique_ptr<KidneyRescue> rescue;
     Time expiry = 0, ready = 0;
     Time opened_at = 0;
@@ -2480,7 +2488,7 @@ struct Output {
     std::ofstream entrant_rank_coverage;
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
-    std::ofstream notice_progress, placed_notice_order;
+    std::ofstream notice_progress, placed_notice_order, first_acceptance_frontier;
     std::ofstream out_of_sequence_consideration;
     std::ofstream recovery_damage, rescue_donors;
     std::ofstream medical_activity;
@@ -5815,7 +5823,8 @@ private:
 
     void start_notices(int index,bool schedule_expiration=true) {
         auto& run=allocations[index];
-        if (out.rank_reach.is_open() && !run.restored && open_offer_units(run)>0) {
+        if ((out.rank_reach.is_open() || out.first_acceptance_frontier.is_open()) &&
+            !run.restored && open_offer_units(run)>0) {
             const int original=donor_id(index);
             auto& source=allocations[original];
             ++source.kidney_match_starts;
@@ -5892,10 +5901,16 @@ private:
             constexpr std::array names{"noticed","provisional_yes","primary","patient_called","accepted","transplanted"};
             log_out_of_sequence(index,offer,names[static_cast<std::size_t>(stage)]);
         }
-        if ((!out.rank_reach.is_open() && !out.notice_progress.is_open()) || offer.combined!=CompanionOrgan::none)
+        if ((!out.rank_reach.is_open() && !out.notice_progress.is_open() && !out.first_acceptance_frontier.is_open()) ||
+            offer.combined!=CompanionOrgan::none)
             return;
         auto& allocation=allocations[index];
         if (allocation.restored || allocation.source_donor>=0) return;
+        if (out.first_acceptance_frontier.is_open() && allocation.first_acceptance_at<0 && !allocation.en_bloc &&
+            !allocation.rescue && !offer.dual && stage<=RankReach::patient) {
+            auto& rank=allocation.first_acceptance_frontier.deepest_rank[static_cast<std::size_t>(stage)];
+            rank=std::max(rank,offer.rank);
+        }
         if (out.rank_reach.is_open()) {
             const auto stage_index=static_cast<std::size_t>(stage);
             auto& rank=allocation.highest_stage_rank[stage_index];
@@ -7602,6 +7617,22 @@ private:
         const bool pair=paired_offer(a,o);
         if (pair && (side!=0 || !both_open(a) || a.primary[1].position>=0))
             throw std::logic_error("A paired acceptance needs both recovered kidneys");
+        if (out.first_acceptance_frontier.is_open() && !a.restored && a.source_donor<0 && a.first_acceptance_at<0 &&
+            !a.rescue && !pair && !o.dual && o.combined==CompanionOrgan::none) {
+            auto& frontier=a.first_acceptance_frontier;
+            frontier.accepted_rank=o.rank;
+            for (int earlier=0;earlier<j;++earlier) {
+                const auto& row=a.ranks[earlier];
+                if (row.rank>=o.rank || person(row.listing)==person(o.listing) || row.dual ||
+                    row.combined!=CompanionOrgan::none || !registrations[row.listing].active ||
+                    !(row.status==Status::primary || can_reach_primary(row.status))) continue;
+                if (people[person(row.listing)].busy()) ++frontier.higher_held_elsewhere;
+                else if (row.status==Status::provisional) ++frontier.higher_provisional;
+                else if (row.status==Status::primary) ++frontier.higher_primary;
+                else if (row.status==Status::awaiting) ++frontier.higher_awaiting;
+                else if (row.status==Status::not_sent) ++frontier.higher_unnotified;
+            }
+        }
         stage(a,o,Status::hold);
         remember_hold(index,side,o.listing);
         a.slots[side]=Slot::held;
@@ -8050,6 +8081,16 @@ private:
                                     << ',' << a.deepest_primary_after_acceptance
                                     << ',' << a.deepest_patient_call_after_acceptance << '\n';
             int recovered=(supplied&1)+((supplied&2)!=0);
+            if (out.first_acceptance_frontier.is_open() && !a.restored && !a.en_bloc && !a.rescue &&
+                a.original_kidney_match_at>=0) {
+                const auto& frontier=a.first_acceptance_frontier;
+                out.first_acceptance_frontier << policy.name << ',' << i << ',' << a.original_kidney_match_at << ','
+                    << recovered << ',' << a.first_acceptance_at << ',' << frontier.accepted_rank;
+                for (const int rank:frontier.deepest_rank) out.first_acceptance_frontier << ',' << rank;
+                out.first_acceptance_frontier << ',' << frontier.higher_provisional << ',' << frontier.higher_primary
+                    << ',' << frontier.higher_awaiting << ',' << frontier.higher_unnotified << ','
+                    << frontier.higher_held_elsewhere << '\n';
+            }
             if (out.kidney_weights.is_open() && !a.restored)
                 out.kidney_weights << policy.name << ',' << i << ',' << schedule.kidney_donor_weight(i) << ','
                                    << recovered << ',' << a.en_bloc << ',' << a.list_size << '\n';
@@ -8321,6 +8362,12 @@ int main(int argc,char** argv) {
             output.notice_progress << "scenario,donor,first_acceptance,notices_before,notices_after,deepest_notice_before,"
                                       "deepest_notice_after,deepest_primary_after,deepest_patient_call_after\n";
             output.placed_notice_order << "scenario,donor,rank,accepted_at,first_notice_order\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_first_acceptance_frontier")) {
+            output.open(output.first_acceptance_frontier,"first_acceptance_frontier.csv");
+            output.first_acceptance_frontier << "scenario,donor,match_opened,recovered,first_acceptance,first_acceptance_rank,"
+                "deepest_notice,deepest_provisional,deepest_primary,deepest_patient_call,higher_provisional,higher_primary,"
+                "higher_awaiting,higher_unnotified,higher_held_elsewhere\n";
         }
         if (schedule.recovery_damage) {
             output.open(output.recovery_damage,"recovery_damage.csv");

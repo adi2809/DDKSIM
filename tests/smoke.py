@@ -131,6 +131,24 @@ def main():
         check_long_schedule(binary, fixture, work, placements)
         check_repeat_matching_record(binary, fixture, work)
         check_arrival_typing(binary, fixture, work, placements)
+        ordinary_policies = work/"ordinary_policies.tsv"
+        ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
+        standard_output = work/"ordinary_output"
+        result = run(binary, fixture, ordinary_policies, standard_output)
+        assert result.returncode == 0, result.stderr
+        trace_fixture = work/"frontier_input"
+        copytree(fixture, trace_fixture)
+        (trace_fixture/"trace_first_acceptance_frontier").touch()
+        trace_output = work/"frontier_output"
+        result = run(binary, trace_fixture, ordinary_policies, trace_output)
+        assert result.returncode == 0, result.stderr
+        for name in ("donors.csv", "transplants.csv", "waitlist.csv"):
+            assert (trace_output/name).read_bytes() == (standard_output/name).read_bytes(), name
+        frontier, = rows(trace_output/"first_acceptance_frontier.csv")
+        first_acceptance = min(rows(trace_output/"transplants.csv"), key=lambda row: int(row["patient_acceptance_second"]))
+        assert frontier["first_acceptance"] == first_acceptance["patient_acceptance_second"], frontier
+        assert frontier["first_acceptance_rank"] == first_acceptance["matched_rank"], frontier
+        assert int(frontier["deepest_patient_call"]) >= int(frontier["first_acceptance_rank"]), frontier
 
         reference_row = policies.read_text().splitlines()[0]
         bad_policies = work/"invalid_policies.tsv"
