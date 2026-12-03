@@ -234,6 +234,12 @@ struct ClampOddsByQuality {
     double upper_multiplier = 1.;
 };
 
+struct RankOddsByQuality {
+    double maximum_kdpi;
+    // Shallow/deep, then before/after the first acceptance on this list.
+    std::array<std::array<double,2>,2> multiplier;
+};
+
 struct Schedule {
     ForecastStart forecast;
     ClinicalResponses clinical;
@@ -258,6 +264,8 @@ struct Schedule {
     bool remaining_phase_rates_as_recorded=false;
     std::optional<std::array<double,4>> deep_first_difficulty_odds, deep_remaining_difficulty_odds;
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
+    int deep_program_rank = 0;
+    std::vector<RankOddsByQuality> program_rank_odds;
     std::vector<ClampOddsByQuality> primary_clamp_odds;
     const ClampOddsByQuality& clamp_odds_for(double kdpi) const {
         const auto group=std::ranges::lower_bound(primary_clamp_odds,kdpi,{},&ClampOddsByQuality::maximum_kdpi);
@@ -720,6 +728,25 @@ struct Schedule {
             if (!(input>>value) || value<=0 || value>hour || !(input>>std::ws).eof())
                 throw std::runtime_error(std::string("Invalid review delay in ")+file);
             *cap=value;
+        }
+        if (std::filesystem::exists(path/"program_proceed_odds_by_rank.tsv")) {
+            auto input=read(path,"program_proceed_odds_by_rank.tsv");
+            if (!(input>>deep_program_rank) || deep_program_rank<2)
+                throw std::runtime_error("Program rank odds require a deep rank of at least two");
+            while ((input>>std::ws) && !input.eof()) {
+                RankOddsByQuality entry{};
+                if (!(input>>entry.maximum_kdpi) || !std::isfinite(entry.maximum_kdpi) ||
+                    entry.maximum_kdpi<0 || entry.maximum_kdpi>100 ||
+                    (!program_rank_odds.empty() && entry.maximum_kdpi<=program_rank_odds.back().maximum_kdpi))
+                    throw std::runtime_error("Program rank odds require increasing KDPI limits");
+                for (auto& depth:entry.multiplier)
+                    for (double& value:depth)
+                        if (!(input>>value) || !std::isfinite(value) || value<=0)
+                            throw std::runtime_error("Program rank odds require four positive multipliers per KDPI limit");
+                program_rank_odds.push_back(entry);
+            }
+            if (program_rank_odds.empty() || program_rank_odds.back().maximum_kdpi!=100.)
+                throw std::runtime_error("Program rank odds must cover KDPI through 100");
         }
         const bool use_clamp_odds=std::filesystem::exists(path/"primary_clamp_odds.tsv");
         const bool use_clamp_odds_by_kdpi=std::filesystem::exists(path/"primary_clamp_odds_by_kdpi.tsv");
@@ -7722,6 +7749,9 @@ private:
         if (schedule.remaining_kidney_odds && !a.restored && a.source_donor<0 && !pair && !row.out_of_sequence &&
             (batch_sides || a.front==static_cast<std::size_t>(position)) && (other_state==Slot::held || other_state==Slot::placed))
             primary.response_odds=remaining_kidney_response_odds(index,row);
+        if (!schedule.program_rank_odds.empty() && !a.restored && a.source_donor<0 && !pair && !row.out_of_sequence &&
+            row.combined==CompanionOrgan::none)
+            primary.response_odds*=ranked_program_odds(index,row)[a.first_acceptance_at>=0];
         if (out.primary_rank_outcomes.is_open() && !a.restored && a.source_donor<0 && !pair) {
             const auto rank_band=std::lower_bound(primary_rank_limits.begin(),primary_rank_limits.end(),row.rank)
                 -primary_rank_limits.begin();
@@ -8059,6 +8089,12 @@ private:
         return (*schedule.remaining_kidney_odds)[group][cell];
     }
 
+    const std::array<double,2>& ranked_program_odds(int index,const Offer& offer) const {
+        const auto& groups=schedule.program_rank_odds;
+        const auto group=std::ranges::lower_bound(groups,donor(index).kdpi,{},&RankOddsByQuality::maximum_kdpi);
+        return (group==groups.end() ? groups.back() : *group).multiplier[offer.rank>=schedule.deep_program_rank];
+    }
+
     void group_program_refusal(int index,int position) {
         if (!schedule.group_provisional_refusals || schedule.program_proxy_by_rank)
             return;
@@ -8078,7 +8114,11 @@ private:
                 offer.out_of_sequence || offer.program_decision>=0 || !available(offer.listing) ||
                 candidate(offer.listing).center!=program)
                 continue;
-            const double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
+            double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
+            if (!schedule.program_rank_odds.empty()) {
+                const auto& by_phase=ranked_program_odds(index,offer);
+                adjustment*=std::max(by_phase[0],by_phase[1]);
+            }
             if (!std::isfinite(adjustment)) continue;
             // Bound the odds over every clamp band the later review could reach.
             const double base_chance=odds(base_program_call_probability(index,offer),adjustment);

@@ -459,6 +459,30 @@ def check_ranked_batch(binary, fixture, work, policies):
     assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["deadline"], award
 
 
+def check_rank_program_odds(binary, fixture, work, policies):
+    schedule = work/"rank_program_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join(
+        "\t".join([*line.split()[:-1], "0.5"]) + "\n" for line in decisions.read_text().splitlines()))
+    table = schedule/"program_proceed_odds_by_rank.tsv"
+    table.write_text("2\n100\t1e-12\t1e-12\t1e12\t1e12\n")
+
+    for name in ("sequential_rank_program", "batch_rank_program"):
+        if name == "batch_rank_program":
+            (schedule/"ranked_batches.tsv").write_text("reference\t36\t75\t1\t3\t40\n")
+        output = work/name
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        award, = rows(output/"transplants.csv")
+        assert award["matched_rank"] == "2", award
+
+    table.write_text("2\n85\t1\t1\t2\t2\n")
+    result = run(binary, schedule, policies, work/"rank_program_missing_kdpi")
+    assert result.returncode == 1 and "must cover KDPI through 100" in result.stderr, result
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -573,6 +597,7 @@ def main():
         check_early_opening(binary, fixture, work, ordinary_policies)
         check_ranked_batch(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
+        check_rank_program_odds(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
