@@ -285,6 +285,7 @@ struct Schedule {
     int primary_program_teams = 0;
     bool shared_program_teams = false;
     Time primary_review_start_delay = 0;
+    Time remaining_kidney_review_delay = 0;
     bool group_provisional_refusals=false;
     bool reuse_program_refusal_screen=false;
     bool group_after_mate_placement=false;
@@ -910,6 +911,12 @@ struct Schedule {
             auto input=read(path,"primary_review_start_delay.tsv");
             if (!(input>>primary_review_start_delay) || primary_review_start_delay<0 || !(input>>std::ws).eof())
                 throw std::runtime_error("Primary review start delay requires one nonnegative integer");
+        }
+        if (std::filesystem::exists(path/"remaining_kidney_review_delay.tsv")) {
+            auto input=read(path,"remaining_kidney_review_delay.tsv");
+            if (!(input>>remaining_kidney_review_delay) || remaining_kidney_review_delay<0 ||
+                remaining_kidney_review_delay>day || !(input>>std::ws).eof())
+                throw std::runtime_error("Remaining kidney review delay requires seconds between zero and one day");
         }
         reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
         group_after_mate_placement=std::filesystem::exists(path/"group_after_mate_placement");
@@ -7805,6 +7812,19 @@ private:
         out.ordinary_queue << '\n';
     }
 
+    bool uses_remaining_kidney_review_delay(const Allocation& run) const {
+        return schedule.remaining_kidney_review_delay && !run.restored && run.source_donor<0 &&
+            !run.en_bloc && !run.rescue;
+    }
+
+    bool waiting_to_review_remaining_kidney(const Allocation& run) const {
+        if (!uses_remaining_kidney_review_delay(run) || num(run,Slot::open)!=1) return false;
+        const int mate=run.slots[0]==Slot::open ? 1 : 0;
+        const auto state=run.slots[mate];
+        return (state==Slot::held || state==Slot::placed) && run.accepted_at[mate]>=0 &&
+            now-run.accepted_at[mate]<schedule.remaining_kidney_review_delay;
+    }
+
     void advance(int index) {
         auto& a=allocations[index];
         if (a.rescue) {
@@ -7886,6 +7906,8 @@ private:
                 return trace_queue_wait(index,row.status==Status::awaiting ? "initial_response" : "priority_notice",row.rank);
             }
             if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response",row.rank);
+            if (row.combined==CompanionOrgan::none && waiting_to_review_remaining_kidney(a))
+                return trace_queue_wait(index,"remaining_kidney_review_wait",row.rank);
             if (a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
                 row.combined==CompanionOrgan::none) {
                 if (pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
@@ -8783,6 +8805,10 @@ private:
             clear_primary(index,primary,PrimaryOutcome::accepted);
         }
         if (a.first_acceptance_at<0) a.first_acceptance_at=now;
+        // Notices and provisional replies can proceed before the next primary opens.
+        if (!pair && sides(index)==3 && uses_remaining_kidney_review_delay(a) &&
+            schedule.remaining_kidney_review_delay<a.expiry-now)
+            add(now+schedule.remaining_kidney_review_delay,Kind::advance,index);
         log(index,o,o.combined==CompanionOrgan::none ? "accepted_pending_final_checks" : "combined_kidney_accepted");
         if (o.combined==CompanionOrgan::none) mark_entrant(index,o.listing,EntrantProgress::accepted);
         Time lag=1+static_cast<Time>(draw(offer_key(index,o,108))*2*policy.crossmatch);

@@ -1285,6 +1285,28 @@ def main():
             dates = [int(row["second"]) for row in decision]
             assert dates == sorted(dates), decision
 
+        remaining_input = work/"remaining_kidney_review_input"
+        copytree(trace_fixture, remaining_input)
+        delay_file = remaining_input/"remaining_kidney_review_delay.tsv"
+        delay_file.write_text("30\n")
+        remaining = work/"remaining_kidney_review"
+        result = run(binary, remaining_input, ordinary_policies, remaining)
+        assert result.returncode == 0, result.stderr
+        after = rows(remaining/"final_responses.csv")
+        assert [row for row in after if row["rank"] == "1"] == [row for row in decisions if row["rank"] == "1"], after
+        second_primary, = [row for row in after if row["rank"] == "2" and row["event"] == "primary"]
+        assert int(second_primary["second"]) == int(first_acceptance["patient_acceptance_second"]) + 30, after
+        assert rows(remaining/"initial_responses.csv") == responses
+        assert len(rows(remaining/"transplants.csv")) == 2
+        delay_file.write_text("86400\n")
+        expired_remaining = work/"delay_past_remaining_allocation"
+        result = run(binary, remaining_input, ordinary_policies, expired_remaining)
+        assert result.returncode == 0, result.stderr
+        assert [row["matched_rank"] for row in rows(expired_remaining/"transplants.csv")] == ["1"]
+        delay_file.write_text("-1\n")
+        invalid = run(binary, remaining_input, ordinary_policies, work/"invalid_remaining_review_delay")
+        assert invalid.returncode == 1 and "Remaining kidney review delay" in invalid.stderr, invalid
+
         interest_fixture = work/"interest_by_notice_phase_input"
         copytree(trace_fixture, interest_fixture)
         decisions = interest_fixture/"decisions.tsv"
