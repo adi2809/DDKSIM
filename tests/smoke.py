@@ -168,6 +168,37 @@ def check_completed_final_check(binary, fixture, work, policies):
         assert "Held kidney transport" in result.stderr or "past held-kidney check" in result.stderr, result
 
 
+def check_primary_clamp_odds(binary, fixture, work, policies):
+    schedule = work/"primary_clamp_input"
+    copytree(fixture, schedule)
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join(
+        "\t".join([*line.split()[:-1], "0.5"]) + "\n" for line in decisions.read_text().splitlines()))
+    early_policy = work/"pre_clamp_policy.tsv"
+    policy = policies.read_text().split()
+    policy[8] = "100"
+    early_policy.write_text("\t".join(policy) + "\n")
+    odds = schedule/"primary_clamp_odds.tsv"
+    odds.write_text("-1\t1e8\n0\t1e-8\n5\t1e8\n")
+
+    def observe(name, clamp):
+        (schedule/"arrivals.tsv").write_text(f"0\t100\t{clamp}\n")
+        output = work/name
+        result = run(binary, schedule, early_policy, output)
+        assert result.returncode == 0, result.stderr
+        return [(int(row["time"]), row["event"]) for row in rows(output/"focal_events.csv")
+                if row["event"] in ("patient_called", "program_declined_primary")]
+
+    (reply, event), = observe("clamp_before", 160)
+    assert event == "patient_called"
+    assert observe("clamp_exact", reply) == [(reply, "program_declined_primary")]
+    assert observe("clamp_four_seconds", reply-4) == [(reply, "program_declined_primary")]
+    assert observe("clamp_five_seconds", reply-5) == [(reply, "patient_called")]
+    odds.write_text("0\t1\n5\t0.5\n")
+    result = run(binary, schedule, early_policy, work/"clamp_missing_before")
+    assert result.returncode == 1 and "primary clamp odds" in result.stderr, result
+
+
 def check_opening_epts(binary, fixture, work, policies):
     schedule = work/"opening_epts_input"
     copytree(fixture, schedule)
@@ -249,6 +280,7 @@ def main():
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
+        check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)

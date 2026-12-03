@@ -237,6 +237,8 @@ struct Schedule {
     bool remaining_phase_rates_as_recorded=false;
     std::optional<std::array<double,4>> deep_first_difficulty_odds, deep_remaining_difficulty_odds;
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
+    std::vector<std::pair<Time,double>> primary_clamp_odds;
+    double upper_primary_clamp_odds = 1.;
     bool group_provisional_refusals=false;
     bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
@@ -663,6 +665,20 @@ struct Schedule {
             if (!(input>>value) || value<=0 || value>hour || !(input>>std::ws).eof())
                 throw std::runtime_error(std::string("Invalid review delay in ")+file);
             *cap=value;
+        }
+        if (std::filesystem::exists(path/"primary_clamp_odds.tsv")) {
+            auto input=read(path,"primary_clamp_odds.tsv");
+            while ((input>>std::ws) && !input.eof()) {
+                Time start;
+                double multiplier;
+                if (!(input>>start>>multiplier) || !std::isfinite(multiplier) || multiplier<=0 ||
+                    (primary_clamp_odds.empty() ? start!=-1 : start<=primary_clamp_odds.back().first))
+                    throw std::runtime_error("Invalid primary clamp odds");
+                primary_clamp_odds.emplace_back(start,multiplier);
+                upper_primary_clamp_odds=std::max(upper_primary_clamp_odds,multiplier);
+            }
+            if (primary_clamp_odds.size()<2 || primary_clamp_odds[1].first!=0)
+                throw std::runtime_error("Primary clamp odds require before-clamp and zero-second entries");
         }
         group_provisional_refusals=std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
@@ -2268,6 +2284,7 @@ struct PrimaryOffer {
     double response_odds = 1.;
     std::optional<double> difficulty_odds;
     bool accelerated_refusal = false;
+    bool program_proceeded = false;
 };
 enum class PrimaryOutcome { program_refused, patient_declined, program_deadline, patient_deadline,
                             candidate_unavailable, allocation_ended_before_contact, allocation_ended_after_contact,
@@ -7342,7 +7359,8 @@ private:
                 row.program_decision<0 && !schedule.clinical.applies(DecisionStage::program,candidate(row.listing).center) &&
                 !a.restored && a.source_donor<0 && !pair && !a.en_bloc && !row.dual &&
                 row.combined==CompanionOrgan::none && !row.out_of_sequence &&
-                !modeled_program_call(index,row,side)) {
+                !modeled_program_call(index,row,side,now+*lag) &&
+                (schedule.primary_clamp_odds.empty() || !modeled_program_call(index,row,side,now+*refusal_cap))) {
             lag=refusal_cap;
             a.primary[side].accelerated_refusal=true;
         }
@@ -7486,7 +7504,7 @@ private:
         return recorded ? recorded->proceeded : data.probability(donor(index),o.rank,o.distance).primary_yes;
     }
 
-    bool modeled_program_call(int index,const Offer& o,int side) const {
+    bool modeled_program_call(int index,const Offer& o,int side,Time reply_at) const {
         const auto& a=allocations[index];
         double chance=base_program_call_probability(index,o);
         if (schedule.phase_response_age && o.response_rank_group>0)
@@ -7497,7 +7515,15 @@ private:
             o.response_rank_group>phase_response_rank_limits.size();
         if (!as_recorded && (a.difficult_sides & (pair ? 3 : 1<<side)))
             adjustment*=a.primary[side].difficulty_odds.value_or(policy.hard_odds);
-        return draw(offer_key(index,o,105))<odds(chance,adjustment);
+        chance=odds(chance,adjustment);
+        if (!schedule.primary_clamp_odds.empty()) {
+            const Time clamp=schedule.arrivals[donor_id(index)].clamp;
+            const Time cold=std::max<Time>(0,reply_at-clamp);
+            const Time band_time=reply_at<clamp ? -1 : cold;
+            const auto next=std::ranges::upper_bound(schedule.primary_clamp_odds,band_time,{},&std::pair<Time,double>::first);
+            chance=odds(chance,std::prev(next)->second);
+        }
+        return draw(offer_key(index,o,105))<chance;
     }
 
     double remaining_kidney_response_odds(int index,const Offer& offer) const {
@@ -7531,7 +7557,10 @@ private:
                 continue;
             const double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
             if (!std::isfinite(adjustment)) continue;
-            const double chance=odds(base_program_call_probability(index,offer),adjustment);
+            // Bound the odds over every clamp band the later review could reach.
+            const double base_chance=odds(base_program_call_probability(index,offer),adjustment);
+            const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
+                odds(base_chance,schedule.upper_primary_clamp_odds);
             if (draw(offer_key(index,offer,105))<chance) continue;
             stage(run,offer,Status::no);
             log(index,offer,"grouped_provisional_refusal");
@@ -7543,8 +7572,9 @@ private:
         int side=primary_side(a,j);
         if (side<0) return;
         auto& o=a.ranks[j];
-        const bool calls=!a.primary[side].accelerated_refusal &&
-            (o.program_decision>=0 ? o.program_decision!=0 : modeled_program_call(index,o,side));
+        auto& primary=a.primary[side];
+        const bool calls=primary.program_proceeded || (!primary.accelerated_refusal &&
+            (o.program_decision>=0 ? o.program_decision!=0 : modeled_program_call(index,o,side,now)));
         if (!registrations[o.listing].active || !calls) {
             if (registrations[o.listing].active) {
                 group_program_refusal(index,j);
@@ -7552,7 +7582,6 @@ private:
             } else decline(index,j,side,PrimaryOutcome::candidate_unavailable,"patient_unavailable");
             return;
         }
-        auto& primary=a.primary[side];
         Time deadline=primary.deadline;
         if (now>=deadline) return;
         if (primary.deadline_order) {
@@ -7561,6 +7590,7 @@ private:
             --unqueued_primary_deadlines;
         }
         if (!available(o.listing)) {
+            primary.program_proceeded=true;
             defer_until_hold_ends(index,j,WaitForHold::program_ready);
             return;
         }
