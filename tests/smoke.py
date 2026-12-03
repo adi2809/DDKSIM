@@ -2,6 +2,7 @@
 import csv
 from pathlib import Path
 import resource
+from shutil import copytree
 import signal
 import subprocess
 import sys
@@ -22,6 +23,33 @@ def run(binary, fixture, policies, out, **kwargs):
 def limit_output_file_size():
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+
+def check_long_schedule(binary, fixture, work, placements):
+    day = 86400
+    schedule = work/"long_schedule"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text(f"{1825*day}\t0\t4\n")
+    recipient = next(row for row in placements if row["scenario"] == "reference" and row["person"] != "0")
+    prior = int(recipient["listing"])
+    registry = schedule/"listings.tsv"
+    listings = registry.read_text().splitlines()
+    person, profile, _ = listings[prior].split()
+    registry.write_text("\n".join([*listings, f"{person}\t{profile}\t1"]) + "\n")
+    plan = schedule/"kidney_returns.tsv"
+    delay = 1000*day
+    plan.write_text(f"{prior}\t{len(listings)}\t1\t{delay}\t{delay}\t-1\t-1\n")
+    output = work/"long"
+    result = run(binary, schedule, schedule/"policies.tsv", output)
+    assert result.returncode == 0, result.stderr
+    returned = [row for row in rows(output/"kidney_returns.csv")
+                if row["scenario"] == "reference" and row["event"] == "returned"]
+    assert len(returned) == 1 and returned[0]["person"] == person
+    assert int(returned[0]["second"]) == int(recipient["absolute_second"]) + delay
+
+    plan.write_text(f"{prior}\t{len(listings)}\t1\t{1825*day+1}\t-1\t-1\t-1\n")
+    result = run(binary, schedule, schedule/"policies.tsv", work/"invalid_long")
+    assert result.returncode == 1 and "Invalid or duplicate kidney waiting-list return" in result.stderr, result
 
 
 def main():
@@ -46,6 +74,8 @@ def main():
         assert len({(r["scenario"], r["person"]) for r in placements}) == 4
         for r in rows(first/"rescue_donors.csv"):
             assert 0 < int(r["started_contacts"]) <= int(r["queued_contacts"]) <= int(r["contact_budget"])
+
+        check_long_schedule(binary, fixture, work, placements)
 
         reference_row = policies.read_text().splitlines()[0]
         bad_policies = work/"invalid_policies.tsv"

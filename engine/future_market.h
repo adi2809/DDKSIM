@@ -26,6 +26,7 @@
 using Time = std::int64_t;
 using Path = std::filesystem::path;
 constexpr int hour = 3600, day = 24*hour, samples = 128;
+constexpr int max_market_days = 1825;
 using ReplyDelays = std::array<std::array<int,2>,samples>;
 constexpr std::array reply_rank_bounds{1,5,30,100,500,1000};
 inline std::size_t reply_rank_group(int rank) {

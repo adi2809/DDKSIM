@@ -1973,9 +1973,9 @@ struct Schedule {
                     static_cast<std::size_t>(plan.listing)>=listings.size() || listings[prior].person!=listings[plan.listing].person ||
                     listings[prior].person==focal || listings[plan.listing].listed!=1 ||
                     data.candidates[listings[prior].profile].abo!=data.candidates[listings[plan.listing].profile].abo ||
-                    (plan.active!=0 && plan.active!=1) || plan.relist_after<1 || plan.relist_after>730*day ||
-                    plan.qualify_after< -1 || plan.qualify_after==0 || plan.qualify_after>730*day ||
-                    plan.reinstate_after< -1 || plan.reinstate_after>730*day ||
+                    (plan.active!=0 && plan.active!=1) || plan.relist_after<1 || plan.relist_after>max_market_days*day ||
+                    plan.qualify_after< -1 || plan.qualify_after==0 || plan.qualify_after>max_market_days*day ||
+                    plan.reinstate_after< -1 || plan.reinstate_after>max_market_days*day ||
                     (plan.reinstate_after>=0 && plan.reinstate_after<plan.relist_after) ||
                     plan.reinstated_epts< -1 || plan.reinstated_epts>100 ||
                     (plan.reinstate_after<0 && plan.reinstated_epts>=0) ||

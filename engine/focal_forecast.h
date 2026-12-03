@@ -377,13 +377,13 @@ struct ForecastStart : RestoredAllocation {
             if (!(row >> std::ws).eof() &&
                 (!(row >> rule.stricter_kdpi_day >> rule.stricter_maximum_kdpi) ||
                  (rule.stricter_kdpi_day == 0 ? rule.stricter_maximum_kdpi != 100 :
-                  rule.stricter_kdpi_day < 1 || rule.stricter_kdpi_day > 730 ||
+                  rule.stricter_kdpi_day < 1 || rule.stricter_kdpi_day > max_market_days ||
                   rule.later_choice != static_cast<int>(LaterChoice::accept_qualifying) ||
                   !(rule.stricter_maximum_kdpi >= 0 && rule.stricter_maximum_kdpi <= rule.maximum_kdpi))))
                 throw std::runtime_error("Malformed scheduled focal KDPI limit");
             if (!(row >> std::ws).eof() &&
                 (!(row >> rule.inactive_start_day >> rule.inactive_end_day) || rule.inactive_start_day < 1 ||
-                 rule.inactive_end_day <= rule.inactive_start_day || rule.inactive_end_day > 730))
+                 rule.inactive_end_day <= rule.inactive_start_day || rule.inactive_end_day > max_market_days))
                 throw std::runtime_error("Malformed focal inactivity interval");
             if (!(row >> std::ws).eof() && (!(row >> rule.medical_inactivity) || !rule.inactive_start_day))
                 throw std::runtime_error("Malformed focal medical inactivity indicator");
@@ -394,7 +394,7 @@ struct ForecastStart : RestoredAllocation {
                 !(rule.maximum_kdpi_non_dcd >= 0 && rule.maximum_kdpi_non_dcd <= 100) ||
                 (rule.minimum_improvement!=no_kdpi_improvement && (rule.minimum_improvement < -100 || rule.minimum_improvement > 100)) ||
                 (!has_offer() && (rule.accept_index || rule.minimum_improvement!=no_kdpi_improvement)) ||
-                rule.accept_after_days<0 || rule.accept_after_days>730 ||
+                rule.accept_after_days<0 || rule.accept_after_days>max_market_days ||
                 (rule.accept_after_days>0 && rule.later_choice==static_cast<int>(LaterChoice::decline_all)) ||
                 rule.required_dcd < -1 || rule.required_dcd > 1 || rule.maximum_age_years < -1 ||
                 rule.maximum_distance < -1 || !rules.emplace(name,rule).second)
