@@ -634,6 +634,64 @@ def check_quality_specific_clamp_odds(binary, fixture, work, policies):
     assert invalid.returncode == 1 and "through 100" in invalid.stderr, invalid
 
 
+def check_primary_refusal_delays(binary, fixture, work, policies):
+    schedule = work/"sampled_refusal_input"
+    copytree(fixture, schedule)
+    (schedule/"trace_primary_program_work").touch()
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join("\t".join([*line.split()[:-1], "0"]) + "\n"
+                                 for line in decisions.read_text().splitlines()))
+    table = schedule/"primary_refusal_delays.tsv"
+    values = "".join(" ".join(map(str, (phase, band, *([1] * 128)))) + "\n"
+                     for phase, band in product(range(2), range(3)))
+    table.write_text(values)
+    output = work/"sampled_refusal"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    refused = [row for row in rows(output/"primary_program_work.csv")
+               if row["review_started"] != "-1"]
+    assert refused and all(row["outcome"] == "program_reply" and
+                           int(row["program_ended"]) - int(row["review_started"]) == 1 for row in refused), refused
+
+    table.write_text(values[:-3])
+    result = run(binary, schedule, policies, work/"sampled_refusal_truncated")
+    assert result.returncode == 1 and "Invalid primary refusal delay sample" in result.stderr, result
+    table.write_text(values)
+    (schedule/"primary_refusal_cap.tsv").write_text("3\n")
+    result = run(binary, schedule, policies, work/"sampled_refusal_conflict")
+    assert result.returncode == 1 and "Choose refusal delay samples or fixed refusal caps" in result.stderr, result
+
+
+def check_queued_refusal_phase(binary, fixture, work, policies):
+    schedule = work/"queued_refusal_phase_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("600 1 4\n")
+    (schedule/"arrival_supply.tsv").write_text("0 3\n")
+    (schedule/"primary_review_start_delay.tsv").write_text("100\n")
+    (schedule/"primary_refusal_cap.tsv").write_text("20\n")
+    (schedule/"first_primary_refusal_cap.tsv").write_text("1\n")
+    (schedule/"trace_primary_program_work").touch()
+    (schedule/"initial_reply_clock.tsv").write_text("".join(
+        f"{band} {sample} {delay} {delay}\n" for band, sample in product(range(7), range(128))
+        for delay in [1 if band == 0 else 80]))
+    decisions = schedule/"decisions.tsv"
+    groups = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join(" ".join([*row, "1", "1" if row[0] == "0" else "0"]) + "\n" for row in groups))
+    policy = work/"queued_refusal_phase_policy.tsv"
+    fields = policies.read_text().split()[:22]
+    fields[8:12] = ["100", "500", "500", "30"]
+    policy.write_text(" ".join([*fields, "2"]) + "\n")
+
+    output = work/"queued_refusal_phase"
+    result = run(binary, schedule, policy, output)
+    assert result.returncode == 0, result.stderr
+    donor, = rows(output/"donors.csv")
+    second, = [row for row in rows(output/"primary_program_work.csv") if row["rank"] == "2"]
+    opened, started, ended = (int(second[key]) for key in ("offer_opened", "review_started", "program_ended"))
+    assert opened < int(donor["first_acceptance_at"]) < started, (donor, second)
+    assert ended - started == 1, second
+
+
 def check_arrival_donor_demographics(binary, fixture, work, policies):
     schedule = work/"donor_demographics_input"
     copytree(fixture, schedule)
@@ -1058,6 +1116,8 @@ def main():
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_information_and_review_start(binary, fixture, work, ordinary_policies)
         check_quality_specific_clamp_odds(binary, fixture, work, ordinary_policies)
+        check_primary_refusal_delays(binary, fixture, work, ordinary_policies)
+        check_queued_refusal_phase(binary, fixture, work, ordinary_policies)
         check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
         check_early_opening(binary, fixture, work, ordinary_policies)
         check_ranked_batch(binary, fixture, work, ordinary_policies)

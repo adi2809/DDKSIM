@@ -228,6 +228,7 @@ struct ProgramProxyCell {
 constexpr std::array remaining_kidney_rank_limits{30,100,500,1000,5000};
 constexpr std::array remaining_kidney_rank_labels{"2-30","31-100","101-500","501-1000","1001-5000"};
 constexpr std::array phase_response_rank_limits{1,5,30,100,500,1000,5000};
+constexpr std::array refusal_delay_rank_limits{30,499};
 constexpr std::array range_reach_size_limits{3,10};
 constexpr std::array targeted_rank_limits{1000,2500,5000,10000};
 
@@ -268,6 +269,8 @@ struct Schedule {
     bool remaining_phase_rates_as_recorded=false;
     std::optional<std::array<double,4>> deep_first_difficulty_odds, deep_remaining_difficulty_odds;
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
+    using RefusalDelaySamples = std::array<std::array<Time,samples>,refusal_delay_rank_limits.size()+1>;
+    std::optional<std::array<RefusalDelaySamples,2>> primary_refusal_delays;
     int deep_program_rank = 0;
     std::vector<RankOddsByQuality> program_rank_odds;
     struct InitialRankOdds { int maximum_rank; double pre_clamp, post_clamp; };
@@ -801,6 +804,23 @@ struct Schedule {
             if (!(input>>value) || value<=0 || value>hour || !(input>>std::ws).eof())
                 throw std::runtime_error(std::string("Invalid review delay in ")+file);
             *cap=value;
+        }
+        if (std::filesystem::exists(path/"primary_refusal_delays.tsv")) {
+            if (primary_refusal_cap || first_primary_refusal_cap)
+                throw std::runtime_error("Choose refusal delay samples or fixed refusal caps");
+            auto input=read(path,"primary_refusal_delays.tsv");
+            auto& delays=primary_refusal_delays.emplace();
+            for (std::size_t phase=0;phase<delays.size();++phase) {
+                for (std::size_t band=0;band<delays[phase].size();++band) {
+                    int file_phase,file_band;
+                    if (!(input>>file_phase>>file_band) || file_phase!=static_cast<int>(phase) || file_band!=static_cast<int>(band))
+                        throw std::runtime_error("Invalid primary refusal delay group");
+                    for (auto& delay:delays[phase][band])
+                        if (!(input>>delay) || delay<=0 || delay>hour)
+                            throw std::runtime_error("Invalid primary refusal delay sample");
+                }
+            }
+            if (!(input>>std::ws).eof()) throw std::runtime_error("Unexpected primary refusal delay samples");
         }
         if (std::filesystem::exists(path/"initial_interest_odds_by_rank.tsv")) {
             auto input=read(path,"initial_interest_odds_by_rank.tsv");
@@ -2548,6 +2568,7 @@ struct PrimaryOffer {
     double response_odds = 1.;
     std::optional<double> difficulty_odds;
     bool accelerated_refusal = false;
+    Time refusal_bound = 0;
     bool program_proceeded = false;
     int reviewing_program = -1;
     Time opened_at = -1, start_review_at = -1;
@@ -8107,6 +8128,15 @@ private:
         } else set_primary(a,side,position,deadline);
         auto& primary=batch_sides ? a.ranked_batch->reviews.at(position) : a.primary[side];
         primary.opened_at=now;
+        // Waiting for a team does not change the refusal clock assigned to the offer.
+        primary.refusal_bound=schedule.primary_refusal_cap.value_or(0);
+        if (a.first_acceptance_at<0 && schedule.first_primary_refusal_cap)
+            primary.refusal_bound=*schedule.first_primary_refusal_cap;
+        if (schedule.primary_refusal_delays) {
+            const bool remaining=other_state==Slot::held || other_state==Slot::placed;
+            const auto band=std::ranges::lower_bound(refusal_delay_rank_limits,row.rank)-refusal_delay_rank_limits.begin();
+            primary.refusal_bound=(*schedule.primary_refusal_delays)[remaining][band][mix(offer_key(index,row,397))%samples];
+        }
         if (schedule.deep_first_difficulty_odds && !a.restored && a.source_donor<0 && !pair &&
             !a.en_bloc && !row.dual && row.combined==CompanionOrgan::none && !row.out_of_sequence &&
             row.rank>500 && a.first_acceptance_at<0)
@@ -8235,21 +8265,20 @@ private:
         auto& row=a.ranks[position];
         const Time deadline=primary.deadline;
         auto lag=primary_lag(index,row,false);
-        const auto refusal_cap=a.first_acceptance_at<0 && schedule.first_primary_refusal_cap
-            ? schedule.first_primary_refusal_cap : schedule.primary_refusal_cap;
+        const auto refusal_bound=primary.refusal_bound;
         const auto would_call=[&](Time at) {
             const int mask=primary.offered_sides ? primary.offered_sides : 1<<primary.side;
             for (int side=0;side<2;++side)
                 if ((mask&(1<<side)) && modeled_program_call(index,row,primary,side,at)) return true;
             return false;
         };
-        if (refusal_cap && lag && *lag>*refusal_cap &&
+        if (refusal_bound && lag && *lag>refusal_bound &&
                 row.program_decision<0 && !schedule.clinical.applies(DecisionStage::program,candidate(row.listing).center) &&
                 !a.restored && a.source_donor<0 && !paired_offer(a,row) && !a.en_bloc && !row.dual &&
                 row.combined==CompanionOrgan::none && !row.out_of_sequence &&
                 !would_call(now+*lag) &&
-                (schedule.primary_clamp_odds.empty() || !would_call(now+*refusal_cap))) {
-            lag=refusal_cap;
+                (schedule.primary_clamp_odds.empty() || !would_call(now+refusal_bound))) {
+            lag=refusal_bound;
             primary.accelerated_refusal=true;
         }
         if (lag && now+*lag<=deadline) add(now+*lag,Kind::primary_reply,index,position);
