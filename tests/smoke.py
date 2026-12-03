@@ -261,6 +261,23 @@ def check_single_priority_notice(binary, fixture, work, policies):
     result = run(binary, schedule, policy, work/"invalid_clamp_notice_gap")
     assert result.returncode == 1 and "Malformed clamp-aware outreach gaps" in result.stderr, result
 
+    gap_table.unlink()
+    (schedule/"arrivals.tsv").write_text("0\t100\t160\n")
+    (schedule/"trace_clamp_pending_notice").touch()
+    residual_table = schedule/"outreach_clamp_residual.tsv"
+    for delay, expected in ((0, 160), (50, 210), (190, 350)):
+        residual_table.write_text("".join(f"{dcd}\t{sample}\t{delay}\n"
+                                         for dcd, sample in product(range(2), range(128))))
+        output = work/f"notice_revised_at_clamp_{delay}"
+        result = run(binary, schedule, policy, output)
+        assert result.returncode == 0, result.stderr
+        notice, = [int(row["second"]) for row in rows(output/"initial_responses.csv")
+                   if row["event"] == "notice" and row["rank"] == "2"]
+        record, = rows(output/"clamp_pending_notice.csv")
+        assert notice == expected, (delay, notice)
+        assert (record["pending"], int(record["planned_notice"]), int(record["revised_notice"])) == (
+            "1", 280, expected), record
+
 
 def check_original_list_closure(binary, fixture, work, policies):
     schedule = work/"closure_input"

@@ -217,7 +217,7 @@ struct OutreachRange {
     std::array<int,outreach_quarters> program_positions{}, candidate_positions{};
 };
 struct OutreachContinuation { double probability; std::array<Time,samples> gaps; };
-enum class WaveTiming { planned, priority, restored };
+enum class WaveTiming { planned, priority, restored, clamp_residual };
 
 struct ProgramProxyCell {
     double proceeded{};
@@ -291,6 +291,7 @@ struct Schedule {
     PostAcceptanceClock post_acceptance_clock;
     std::vector<OutreachWaves> outreach;
     std::vector<std::array<std::array<Time,2>,samples>> outreach_clamp_gaps;
+    std::optional<std::array<std::array<Time,samples>,2>> outreach_clamp_residual;
     std::vector<std::array<OutreachRange,samples>> outreach_ranges;
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
@@ -712,6 +713,23 @@ struct Schedule {
             }
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra clamp-aware outreach gaps");
+        }
+        if (std::filesystem::exists(path/"outreach_clamp_residual.tsv")) {
+            if (outreach.empty() || !outreach_continuation.empty())
+                throw std::runtime_error("Clamp-time outreach updates require a fitted wave clock without continuation");
+            auto input=read(path,"outreach_clamp_residual.tsv");
+            auto& groups=outreach_clamp_residual.emplace();
+            for (int dcd=0;dcd<2;++dcd) {
+                for (int sample=0;sample<samples;++sample) {
+                    int type,position;
+                    auto& delay=groups[dcd][sample];
+                    if (!(input>>type>>position>>delay) || type!=dcd || position!=sample ||
+                        delay<0 || delay>48*hour)
+                        throw std::runtime_error("Malformed clamp-time outreach delay");
+                }
+            }
+            std::string extra;
+            if (input>>extra) throw std::runtime_error("Unexpected extra clamp-time outreach delays");
         }
         const bool positioned_outreach=std::filesystem::exists(path/"outreach_positioned.tsv");
         const bool empirical_outreach=std::filesystem::exists(path/"outreach_empirical.tsv");
@@ -2308,7 +2326,8 @@ enum class Kind {
     initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, primary_review_start,
     rescue_settle, ranked_batch_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
-    out_of_sequence_review, advance, backup_refill, priority_notice_wake, release, day_end, kidney_inventory_snapshot
+    out_of_sequence_review, advance, backup_refill, priority_notice_wake, clamp_outreach_update, release, day_end,
+    kidney_inventory_snapshot
 };
 struct Event {
     Time at; Kind kind;
@@ -2748,6 +2767,7 @@ struct Output {
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
     std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
     std::ofstream provisional_progress, ordinary_queue, kidney_side_stages;
+    std::ofstream clamp_pending_notice;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -6211,6 +6231,11 @@ private:
         trace_queue_wait(index,"opening");
         add(std::max(now,run.ready),Kind::ready,index);
         reschedule(index,now);
+        if ((schedule.outreach_clamp_residual || out.clamp_pending_notice.is_open()) &&
+            !run.restored && run.source_donor<0 && !run.en_bloc) {
+            const Time clamp=schedule.arrivals[index].clamp;
+            if (now<clamp && clamp<run.expiry) add(clamp,Kind::clamp_outreach_update,index);
+        }
         if (policy.ranked_batch && !run.restored && run.source_donor<0 && !run.en_bloc &&
                 donor(index).kdpi>=policy.ranked_batch->minimum_kdpi && run.list_size>0) {
             const auto& setting=*policy.ranked_batch;
@@ -6485,11 +6510,29 @@ private:
                 if (move_earlier) earliest=spaced;
             }
         }
-        if ((run.release_at>=0 && !move_earlier) || earliest>=run.expiry || run.cursor>=run.ranks.size()) return;
+        if ((run.release_at>=0 && !move_earlier && timing!=WaveTiming::clamp_residual) ||
+            earliest>=run.expiry || run.cursor>=run.ranks.size()) return;
         if (anchored && move_earlier && run.release_anchor<0) run.release_anchor=run.release_at;
         run.release_at=earliest;
         run.release_fixed=timing==WaveTiming::restored;
         add(earliest,Kind::release,index,++run.release_token);
+    }
+
+    void update_pending_notice_at_clamp(int index) {
+        auto& run=allocations[index];
+        const Time planned=run.release_at;
+        const bool pending=planned>now && run.last_notice_wave_at>=0 && run.last_notice_wave_at<now &&
+            !run.release_fixed && run.release_anchor<0 && open_offer_units(run)>0 &&
+            !run.combined_blocks_kidney && !run.sides_waiting_for_candidate_updates;
+        if (pending && schedule.outreach_clamp_residual) {
+            // A wave still pending at clamp was selected by its earlier gap draw.
+            const auto sample=mix(allocation_key(index,0,992))%samples;
+            const Time updated=now+(*schedule.outreach_clamp_residual)[donor(index).dcd][sample];
+            if (updated!=planned) reschedule(index,updated,WaveTiming::clamp_residual);
+        }
+        if (out.clamp_pending_notice.is_open())
+            out.clamp_pending_notice << policy.name << ',' << index << ',' << now << ',' << run.last_notice_wave_at << ','
+                << pending << ',' << planned << ',' << run.release_at << '\n';
     }
     bool limits_provisional_interest() const {
         return schedule.outreach.empty() || !schedule.outreach_ranges.empty();
@@ -7256,6 +7299,7 @@ private:
             case Kind::release:
                 if (j==a.release_token) release(i);
                 break;
+            case Kind::clamp_outreach_update: update_pending_notice_at_clamp(i); break;
             case Kind::initial_deadline:
             case Kind::range_reply: {
                 int closed=0;
@@ -9443,6 +9487,10 @@ int main(int argc,char** argv) {
             output.ordinary_queue << "scenario,donor,second,reason";
             if (std::filesystem::exists(schedule_folder/"trace_initial_contacts")) output.ordinary_queue << ",rank";
             output.ordinary_queue << '\n';
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_clamp_pending_notice")) {
+            output.open(output.clamp_pending_notice,"clamp_pending_notice.csv");
+            output.clamp_pending_notice << "scenario,donor,clamp,last_wave,pending,planned_notice,revised_notice\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_kidney_side_stages")) {
             output.open(output.kidney_side_stages,"kidney_side_stages.csv");
