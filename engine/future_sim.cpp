@@ -284,6 +284,8 @@ struct Schedule {
     std::vector<std::array<OutreachRange,samples>> outreach_ranges;
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
+    struct PriorityNoticeWindow { Time start_cold, end_cold, spacing; };
+    std::optional<PriorityNoticeWindow> priority_notice_window;
     bool outreach_sequence = false;
     bool outreach_program_intervals = false;
     bool outreach_all_positions = false;
@@ -623,6 +625,15 @@ struct Schedule {
             }
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra grouped outreach samples");
+        }
+        if (std::filesystem::exists(path/"priority_notice_window.tsv")) {
+            auto input=read(path,"priority_notice_window.tsv");
+            PriorityNoticeWindow window{};
+            if (!(input>>window.start_cold>>window.end_cold>>window.spacing) || !(input>>std::ws).eof() ||
+                window.start_cold<0 || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
+                window.spacing<0 || window.spacing>continuation_window)
+                throw std::runtime_error("Invalid priority notice window");
+            priority_notice_window=window;
         }
         outreach_sequence=std::filesystem::exists(path/"outreach_sequence.tsv");
         outreach_program_intervals=std::filesystem::exists(path/"outreach_program_intervals");
@@ -2568,6 +2579,7 @@ struct Allocation : AllocationCounts {
     Time expiry = 0, ready = 0;
     Time opened_at = 0;
     Time release_at = -1;
+    Time last_notice_wave_at = -1;
     int source_donor = -1, released_sides = 0, previous_run = -1, edition = 0;
     int typing_profile = -1;
     std::array<int,2> released_runs{-1,-1};
@@ -6349,8 +6361,16 @@ private:
     void reschedule(int index, Time earliest, WaveTiming timing=WaveTiming::planned) {
         auto& run=allocations[index];
         if (run.rescue) return;
-        bool move_earlier=!schedule.outreach_continuation.empty() && timing==WaveTiming::priority &&
-            !run.release_fixed && earliest<run.release_at;
+        bool move_earlier=false;
+        if (timing==WaveTiming::priority && !run.release_fixed && earliest<run.release_at) {
+            move_earlier=!schedule.outreach_continuation.empty();
+            if (const auto& window=schedule.priority_notice_window) {
+                const Time clamp=schedule.arrivals[donor_id(index)].clamp;
+                const Time spaced=std::max(earliest,run.last_notice_wave_at<0 ? earliest : run.last_notice_wave_at+window->spacing);
+                move_earlier=earliest>=clamp+window->start_cold && spaced<clamp+window->end_cold && spaced<run.release_at;
+                if (move_earlier) earliest=spaced;
+            }
+        }
         if ((run.release_at>=0 && !move_earlier) || earliest>=run.expiry || run.cursor>=run.ranks.size()) return;
         run.release_at=earliest;
         run.release_fixed=timing==WaveTiming::restored;
@@ -6852,6 +6872,7 @@ private:
         }
         if (offered) {
             ++run.waves;
+            run.last_notice_wave_at=now;
             run.noticed+=offered;
             for (auto& [center,rows]:group) send_notice(index,center,std::move(rows));
         }

@@ -157,6 +157,7 @@ def check_priority_notice(binary, fixture, work, policies):
     fields[7] = "1"
     policy.write_text("\t".join(fields) + "\n")
 
+    (schedule/"priority_notice_window.tsv").write_text("0 100 0\n")
     for next_notice in (-1, 30):
         (active/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t700\t0\t0\t0\t{next_notice}\t0\t0\n")
         output = work/f"priority_notice_{next_notice}"
@@ -635,9 +636,27 @@ def main():
         copytree(fixture, grouped)
         wave_cells = list(product(range(2), range(3), range(128)))
         (grouped/"outreach_waves.tsv").write_text("".join(
-            f"{dcd} {phase} {sample} 1 3000\n" for dcd, phase, sample in wave_cells))
+            f"{dcd} {phase} {sample} 1 180\n" for dcd, phase, sample in wave_cells))
         (grouped/"outreach_ranges.tsv").write_text("".join(
             f"{dcd} {phase} {sample} 1 1 1\n" for dcd, phase, sample in wave_cells))
+        (grouped/"trace_rank_stage_time.tsv").write_text("2\n")
+        priority_window = grouped/"priority_notice_window.tsv"
+        for trial, config, expected in (
+            ("control", "", "280"), ("within", "0 80 75", "175"),
+            ("before", "25 80 75", "280"), ("too_late", "0 15 75", "280"),
+        ):
+            if config:
+                priority_window.write_text(config + "\n")
+            output = work/f"priority_window_{trial}"
+            result = run(binary, grouped, ordinary_policies, output)
+            assert result.returncode == 0, result.stderr
+            notice, = [row for row in rows(output/"rank_stage_times.csv") if row["stage"] == "noticed"]
+            assert notice["second"] == expected, (trial, notice)
+        priority_window.write_text("25 25 75\n")
+        result = run(binary, grouped, ordinary_policies, work/"invalid_priority_window")
+        assert result.returncode == 1 and "Invalid priority notice window" in result.stderr, result
+        priority_window.unlink()
+
         (grouped/"outreach_sequence.tsv").write_text("".join(
             f"{dcd} {kidneys} {phase} {sample} 1 5\n"
             for dcd, kidneys, phase, sample in product(range(2), (1, 2), range(28), range(128))))
