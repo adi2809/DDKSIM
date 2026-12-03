@@ -278,6 +278,7 @@ struct Schedule {
     Time primary_review_start_delay = 0;
     bool group_provisional_refusals=false;
     bool reuse_program_refusal_screen=false;
+    bool group_after_mate_placement=false;
     bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
     std::optional<std::array<std::array<double,8>,remaining_kidney_rank_limits.size()>> remaining_kidney_odds;
@@ -819,7 +820,8 @@ struct Schedule {
                 throw std::runtime_error("Primary review start delay requires one nonnegative integer");
         }
         reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
-        group_provisional_refusals=reuse_program_refusal_screen ||
+        group_after_mate_placement=std::filesystem::exists(path/"group_after_mate_placement");
+        group_provisional_refusals=reuse_program_refusal_screen || group_after_mate_placement ||
             std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
         if (remaining_phase_rates_as_recorded && !phase_proxy)
@@ -2275,6 +2277,7 @@ struct Event {
 enum class Status { not_sent, awaiting, provisional, primary, hold, no, placed };
 enum class Slot { absent, open, held, placed, expired, moved_to_new_match };
 enum class KidneyProgress { before_primary, primary, actionable, accepted };
+constexpr std::array kidney_progress_names{"before_primary","primary","actionable","accepted"};
 enum class RankReach : std::size_t { noticed, interested, primary, patient, accepted, transplanted, count };
 constexpr std::array rank_stage_names{"noticed","provisional_yes","primary","patient_called","accepted","transplanted"};
 static_assert(rank_stage_names.size()==static_cast<std::size_t>(RankReach::count));
@@ -2697,7 +2700,7 @@ struct Output {
     std::ofstream donors, daily, transplants, focal, events, forecast_offers, focal_status, planned_registrations, focal_closures;
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
     std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
-    std::ofstream provisional_progress, ordinary_queue;
+    std::ofstream provisional_progress, ordinary_queue, kidney_side_stages;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -7992,11 +7995,19 @@ private:
 
     void record_kidney_progress(int index,int side,KidneyProgress stage,bool pair) {
         // Keep progress with the recovered kidney across a release and re-match.
-        auto& furthest=allocations[donor_id(index)].furthest[side];
+        const int original=donor_id(index);
+        auto& origin=allocations[original];
+        auto& furthest=origin.furthest[side];
         furthest=std::max(furthest,stage);
-        if (pair) {
-            auto& second=allocations[donor_id(index)].furthest[1];
-            second=std::max(second,stage);
+        if (pair) origin.furthest[1]=std::max(origin.furthest[1],stage);
+        if (!out.kidney_side_stages.is_open() || original<schedule.restored_count()) return;
+        for (int traced=side;traced<=(pair ? 1 : side);++traced) {
+            const int mate=1-traced;
+            const int mate_run=origin.released_runs[mate];
+            const auto slot=mate_run>=0 ? allocations[mate_run].slots[mate] : origin.slots[mate];
+            out.kidney_side_stages << policy.name << ',' << original << ',' << index << ',' << traced << ',' << now << ','
+                << kidney_progress_names[static_cast<std::size_t>(stage)] << ',' << kidney_slot_names[static_cast<std::size_t>(slot)]
+                << ',' << static_cast<bool>(allocations[index].difficult_sides&(1<<traced)) << ',' << pair << '\n';
         }
     }
 
@@ -8214,14 +8225,30 @@ private:
             adjustment*=std::max(by_phase[0],by_phase[1]);
         }
         if (!std::isfinite(adjustment)) return false;
-        double base_chance=odds(base_program_call_probability(index,offer),adjustment);
-        if (run.donor_program_odds!=1) base_chance=odds(base_chance,run.donor_program_odds);
-        const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
-            odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
-        if (draw(offer_key(index,offer,105))<chance) return false;
+        const double base=base_program_call_probability(index,offer);
+        const auto upper_chance=[&](double factor) {
+            double chance=odds(base,factor);
+            if (run.donor_program_odds!=1) chance=odds(chance,run.donor_program_odds);
+            return schedule.primary_clamp_odds.empty() ? chance :
+                odds(chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
+        };
+        const double choice=draw(offer_key(index,offer,105));
+        const bool needs_side_bound=choice<upper_chance(adjustment);
+        if (needs_side_bound) {
+            if (!schedule.group_after_mate_placement) return false;
+            int side=run.slots[0]==Slot::placed ? 1 : 0;
+            if (run.slots[1-side]!=Slot::placed || run.slots[side]!=Slot::open ||
+                !(run.difficult_sides&(1<<side)) || (offer.refused_sides&(1<<side))) return false;
+            // A transplanted mate cannot return to this list as an easier offer.
+            const double penalty=schedule.deep_remaining_difficulty_odds && offer.rank>500 ?
+                (*schedule.deep_remaining_difficulty_odds)[kdpi_group(donor(index).kdpi)] : policy.hard_odds;
+            if (!(penalty>0 && penalty<1) || choice<upper_chance(adjustment*penalty)) return false;
+        }
         stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
-        record_original_offer_event(out.final_responses,index,offer,reused ? "reused_grouped_no" : "grouped_no");
-        log(index,offer,reused ? "reused_grouped_provisional_refusal" : "grouped_provisional_refusal");
+        record_original_offer_event(out.final_responses,index,offer,
+            needs_side_bound ? "placed_mate_grouped_no" : reused ? "reused_grouped_no" : "grouped_no");
+        log(index,offer,needs_side_bound ? "placed_mate_grouped_provisional_refusal" :
+            reused ? "reused_grouped_provisional_refusal" : "grouped_provisional_refusal");
         return true;
     }
 
@@ -8948,12 +8975,11 @@ private:
                 expired+=status==Slot::expired;
                 remaining+=status==Slot::open || status==Slot::held;
                 if (out.kidney_progress.is_open() && i>=schedule.restored_count() && status!=Slot::absent) {
-                    static constexpr std::array stages{"before_primary","primary","actionable","accepted"};
                     const char* disposition=status==Slot::placed ? "transplanted" : status==Slot::expired ? "expired" : "in_progress";
                     if (status==Slot::placed && a.furthest[side]!=KidneyProgress::accepted)
                         throw std::logic_error("A generated kidney was placed without a prior acceptance");
                     const char* furthest=a.furthest[side]==KidneyProgress::before_primary && a.program_notices==0
-                        ? "before_notice" : stages[static_cast<int>(a.furthest[side])];
+                        ? "before_notice" : kidney_progress_names[static_cast<int>(a.furthest[side])];
                     out.kidney_progress << policy.name << ',' << i << ',' << side << ','
                                         << static_cast<bool>(a.difficult_sides&(1<<side)) << ','
                                         << furthest << ',' << disposition << '\n';
@@ -9233,6 +9259,14 @@ int main(int argc,char** argv) {
         if (std::filesystem::exists(schedule_folder/"trace_ordinary_queue")) {
             output.open(output.ordinary_queue,"ordinary_queue.csv");
             output.ordinary_queue << "scenario,donor,second,reason\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_kidney_side_stages")) {
+            output.open(output.kidney_side_stages,"kidney_side_stages.csv");
+            output.kidney_side_stages << "scenario,donor,match,side,second,stage,mate_state,difficult,paired\n";
+            if (!output.kidney_progress.is_open()) {
+                output.open(output.kidney_progress,"forecast_kidney_progress.csv");
+                output.kidney_progress << "scenario,donor,side,difficult,furthest,disposition\n";
+            }
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
             auto config=read(schedule_folder,"trace_original_rank_head.tsv");

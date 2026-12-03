@@ -579,6 +579,50 @@ def check_donor_program_proceed(binary, fixture, work, policies):
     assert result.returncode == 1 and "donor_program_proceed.tsv" in result.stderr, result
 
 
+def check_group_after_mate_placement(binary, fixture, work, policies):
+    schedule = work/"placed_mate_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t3\n")
+    (schedule/"arrival_information_ready.tsv").write_text("0\t160\n")
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    (schedule/"primary_review_start_delay.tsv").write_text("10\n")
+    (schedule/"transplant_seconds.tsv").write_text("1\n"*128)
+    (schedule/"group_provisional_refusals").touch()
+    (schedule/"trace_kidney_side_stages").touch()
+    (schedule/"trace_final_responses").touch()
+    difficulty = schedule/"kidney_difficulty.tsv"
+    difficulty.write_text("".join(f"{paired}\t{quality}\t{dcd}\t0\t{paired}\n"
+                                  for paired, quality, dcd in product(range(2), range(4), range(2))))
+    candidates = schedule/"candidates.tsv"
+    entries = [line.split() for line in candidates.read_text().splitlines()]
+    for row in entries[:3]:
+        row[1] = "0"
+    candidates.write_text("".join("\t".join(row) + "\n" for row in entries))
+    decisions = schedule/"decisions.tsv"
+    fields = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join("\t".join([*row, "1", "1" if row[0] == "0" else ".95"]) + "\n" for row in fields))
+    policy = work/"placed_mate_policy.tsv"
+    policy_values = policies.read_text().split()
+    policy_values[19] = "1e-10"
+    policy.write_text("\t".join(policy_values)+"\n")
+
+    baseline = work/"placed_mate_baseline"
+    result = run(binary, schedule, policy, baseline)
+    assert result.returncode == 0, result.stderr
+    (schedule/"group_after_mate_placement").touch()
+    adjusted = work/"placed_mate_group"
+    result = run(binary, schedule, policy, adjusted)
+    assert result.returncode == 0, result.stderr
+    placed, = rows(adjusted/"transplants.csv")
+    assert rows(baseline/"transplants.csv") == [placed], placed
+    closed, = [row for row in rows(adjusted/"final_responses.csv") if row["event"]=="placed_mate_grouped_no"]
+    assert closed["rank"]=="3" and int(closed["second"]) >= int(placed["absolute_second"]), closed
+    before = [row for row in rows(baseline/"kidney_side_stages.csv") if row["stage"]=="primary"]
+    after = [row for row in rows(adjusted/"kidney_side_stages.csv") if row["stage"]=="primary"]
+    assert len(after)==2 and len(before)==3, (before, after)
+    assert {row["disposition"] for row in rows(adjusted/"forecast_kidney_progress.csv")}=={"transplanted","expired"}
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -697,6 +741,7 @@ def main():
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
+        check_group_after_mate_placement(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr
