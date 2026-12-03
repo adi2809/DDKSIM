@@ -2494,13 +2494,15 @@ struct Output {
     std::ofstream medical_activity;
     std::ofstream kidney_weights;
     std::ofstream kidney_returns, waiting_transfers;
+    bool trace_surgery_age;
     std::ofstream candidate_updates, registration_activity, released_kidney_assistance, urgency_events, urgency_ranks, paired_biopsies;
     explicit Output(const Path& folder,bool forecasting,bool trace_credit_updates=false,bool trace_dialysis_starts=false,
                     bool trace_profile_updates=false,bool staged_transplant_clock=false,bool trace_liver_followup=false,
                     bool trace_generated_qualification=false,bool trace_entrant_access=false,bool trace_kidney_returns=false,
                     bool trace_waiting_transfers=false,bool trace_registration_activity=false,bool trace_medical_exits=false,
-                    bool trace_entrant_people=false,bool trace_rank_reach=false,int rank_reach_days=0)
-        : directory(folder) {
+                    bool trace_entrant_people=false,bool trace_rank_reach=false,int rank_reach_days=0,
+                    bool trace_surgery_age=false)
+        : trace_surgery_age(trace_surgery_age),directory(folder) {
         open(donors,"donors.csv");
         open(daily,"waitlist.csv");
         open(transplants,"transplants.csv");
@@ -2542,7 +2544,9 @@ struct Output {
                        "waiting_seconds,distance_nm,absolute_second,after_arrival_seconds,after_clamp_seconds,"
                        "patient_acceptance_second";
         if (staged_transplant_clock) transplants << ",hospital_check_in_second,final_check_second";
-        transplants << ",side_selection_authority,allocation_route\n";
+        transplants << ",side_selection_authority,allocation_route";
+        if (trace_surgery_age) transplants << ",age_at_transplant";
+        transplants << '\n';
         focal << "scenario,person,exit,exit_at,ranked_after_first_choice,first_call_at,first_call_kdpi,"
                  "next_call_at,next_call_kdpi,best_later_kdpi,transplant_at,transplant_kdpi\n";
         events << "scenario,time,donor,event,listing,rank,kdpi\n";
@@ -2913,6 +2917,14 @@ private:
     double registration_age(int row,const Candidate& c) const {
         const auto age=registrations[row].modeled_return_age;
         return age>=0 ? age : c.age;
+    }
+    double age_at_transplant(int row) const {
+        constexpr double seconds_per_year=365.2425*day;
+        auto age=registration_age(row,candidate(row));
+        const auto& birthdays=schedule.listings[row].score_birthdays;
+        if (birthdays) age=18+static_cast<double>(now-(*birthdays)[1])/seconds_per_year;
+        else if (age>=0) age+=static_cast<double>(now-registrations[row].listed_at)/seconds_per_year;
+        return std::isfinite(age) && age>=0 && age<=125 ? age : -1.;
     }
     int registration_age_band(int row) const {
         const auto age=registrations[row].modeled_return_age;
@@ -8036,7 +8048,13 @@ private:
         }
         if (o.combined!=CompanionOrgan::none) ++a.combined_transplants;
         out.transplants << ',' << (pair ? "" : (o.combined!=CompanionOrgan::none || o.opo_selects_side) ? "opo" : "program")
-                        << ',' << allocation_route(o.combined) << '\n';
+                        << ',' << allocation_route(o.combined);
+        if (out.trace_surgery_age) {
+            const auto precision=out.transplants.precision(std::numeric_limits<double>::max_digits10);
+            out.transplants << ',' << age_at_transplant(o.listing);
+            out.transplants.precision(precision);
+        }
+        out.transplants << '\n';
         if (out.placed_notice_order.is_open() && !a.restored && a.source_donor<0 && !pair && sides(index)==3 &&
             o.combined==CompanionOrgan::none) {
             constexpr std::array order{"none","before","after"};
@@ -8319,7 +8337,7 @@ int main(int argc,char** argv) {
                       std::filesystem::exists(Path(argv[2])/"trace_entrant_access"),!schedule.kidney_returns.empty(),
                       !schedule.waiting_time_transfers.empty(),!schedule.registration_activity.empty(),bool(schedule.medical_exit_rates),
                       std::filesystem::exists(schedule_folder/"trace_entrant_people"),
-                      trace_rank_reach,rank_reach_days};
+                      trace_rank_reach,rank_reach_days,std::filesystem::exists(schedule_folder/"trace_surgery_age")};
         if (schedule.generated_medical_urgency) {
             output.open(output.urgency_events,"generated_medical_urgency.csv");
             output.urgency_events << "scenario,listing,second,cause\n";

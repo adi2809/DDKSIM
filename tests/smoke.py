@@ -131,6 +131,27 @@ def main():
         check_long_schedule(binary, fixture, work, placements)
         check_repeat_matching_record(binary, fixture, work)
         check_arrival_typing(binary, fixture, work, placements)
+        age_fixture = work/"surgery_age_input"
+        copytree(fixture, age_fixture)
+        year = 365*86400
+        opening = {i for i, row in enumerate((age_fixture/"listings.tsv").read_text().splitlines())
+                   if int(row.split()[2]) <= 0}
+        (age_fixture/"score_birthdays.tsv").write_text(
+            "".join(f"{i}\t{-59*year}\t{-52*year}\n" for i in sorted(opening)))
+        age_control = work/"surgery_age_control"
+        assert run(binary, age_fixture, policies, age_control).returncode == 0
+        (age_fixture/"trace_surgery_age").touch()
+        age_output = work/"surgery_age_output"
+        result = run(binary, age_fixture, policies, age_output)
+        assert result.returncode == 0, result.stderr
+        aged = rows(age_output/"transplants.csv")
+        measured = [row for row in aged if int(row["listing"]) in opening]
+        assert measured and all(float(row["age_at_transplant"]) > 69 for row in measured), aged
+        assert any(float(row["age_at_listing"]) < 65 for row in measured), measured
+        for row in aged:
+            row.pop("age_at_transplant")
+        assert aged == rows(age_control/"transplants.csv")
+
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         standard_output = work/"ordinary_output"
