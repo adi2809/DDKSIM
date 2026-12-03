@@ -81,6 +81,7 @@ struct Arrival {
     std::optional<double> kidney_weight_kg;
     int typing_profile = -1;
     std::optional<Time> information_ready{};
+    std::optional<std::array<double,2>> kidney_difficulty{};
 };
 constexpr Time hepatitis_reply_window=3600;
 struct HepatitisReply { Time delay; bool accept; };
@@ -1676,6 +1677,21 @@ struct Schedule {
                 arrivals[run].sides=sides;
             }
             if (!file.eof()) throw std::runtime_error("Malformed generated donor kidney supply");
+        }
+        if (std::filesystem::exists(path/"arrival_kidney_difficulty.tsv")) {
+            auto file=read(path,"arrival_kidney_difficulty.tsv");
+            int run,previous=restored_count()-1;
+            double one,two;
+            while (file>>std::ws && !file.eof()) {
+                if (!(file>>run>>one>>two) || run<=previous || static_cast<std::size_t>(run)>=arrivals.size() ||
+                    !std::isfinite(one) || !std::isfinite(two) || one<0 || two<0 || one+two>1.00000001)
+                    throw std::runtime_error("Invalid arrival kidney difficulty");
+                auto& arrival=arrivals[run];
+                const int supply=arrival.sides ? arrival.sides : donor_profiles[run].sides;
+                if (supply!=3) throw std::runtime_error("Arrival kidney difficulty requires two recovered kidneys");
+                arrival.kidney_difficulty=std::array{one,two};
+                previous=run;
+            }
         }
         if (std::filesystem::exists(path/"arrival_kdpi.tsv")) {
             auto file=read(path,"arrival_kdpi.tsv");
@@ -4711,9 +4727,10 @@ private:
         // It leaves placement possible for either side under any policy.
         const auto& difficulty_table=data.kidney_difficulty(policy.use_prepared_donor_difficulty,arrival.companion_recovery);
         const auto& difficulty=difficulty_table[recovered==3][kdpi_group(d.kdpi)][d.dcd];
+        const auto [one_difficult,two_difficult]=arrival.kidney_difficulty.value_or(std::array{difficulty[0],difficulty[1]});
         double u=draw(key(index,0,90));
-        if (u<difficulty[1]) run.difficult_sides=recovered;
-        else if (!run.en_bloc && u<difficulty[1]+difficulty[0])
+        if (u<two_difficult) run.difficult_sides=recovered;
+        else if (!run.en_bloc && u<two_difficult+one_difficult)
             run.difficult_sides=recovered==3 ? (draw(key(index,0,91))<.5 ? 1:2) : recovered;
         if (run.expiry<=now) {
             log_focal_arrival(index,false,true);

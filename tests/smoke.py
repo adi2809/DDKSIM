@@ -667,6 +667,31 @@ def check_arrival_donor_demographics(binary, fixture, work, policies):
         assert result.returncode == 1 and "Invalid arrival donor age or BMI" in result.stderr, result
 
 
+def check_arrival_kidney_difficulty(binary, fixture, work, policies):
+    schedule = work/"arrival_difficulty_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0 3\n")
+    input_path = schedule/"arrival_kidney_difficulty.tsv"
+    for count, pair in enumerate(((0, 0), (1, 0), (0, 1))):
+        input_path.write_text(f"0 {pair[0]} {pair[1]}\n")
+        output = work/f"arrival_difficulty_{count}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        donor, = rows(output/"donors.csv")
+        assert int(donor["difficult_kidneys"]) == count and int(donor["recovered"]) == 2, donor
+
+    for label, values in (("duplicate", "0 0 0\n0 0 1\n"), ("total", "0 0.8 0.3\n"),
+                          ("negative", "0 -0.1 0\n"), ("truncated", "0 0\n"), ("donor", "1 0 1\n")):
+        input_path.write_text(values)
+        result = run(binary, schedule, policies, work/f"arrival_difficulty_invalid_{label}")
+        assert result.returncode == 1 and "Invalid arrival kidney difficulty" in result.stderr, result
+
+    (schedule/"arrival_supply.tsv").write_text("0 1\n")
+    input_path.write_text("0 1 0\n")
+    result = run(binary, schedule, policies, work/"arrival_difficulty_one_side")
+    assert result.returncode == 1 and "requires two recovered kidneys" in result.stderr, result
+
+
 def check_truncated_backup_rates(binary, fixture, work, policies):
     schedule = work/"backup_rates_input"
     copytree(fixture, schedule)
@@ -1021,6 +1046,7 @@ def main():
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_arrival_donor_demographics(binary, fixture, work, ordinary_policies)
+        check_arrival_kidney_difficulty(binary, fixture, work, ordinary_policies)
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)
