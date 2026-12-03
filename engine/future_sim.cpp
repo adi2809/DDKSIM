@@ -290,6 +290,7 @@ struct Schedule {
     InitialReplyClock initial_reply_clock;
     PostAcceptanceClock post_acceptance_clock;
     std::vector<OutreachWaves> outreach;
+    std::vector<std::array<std::array<Time,2>,samples>> outreach_clamp_gaps;
     std::vector<std::array<OutreachRange,samples>> outreach_ranges;
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
@@ -691,6 +692,26 @@ struct Schedule {
             }
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra outreach continuation samples");
+        }
+        if (std::filesystem::exists(path/"outreach_clamp_gaps.tsv")) {
+            if (outreach.empty() || !outreach_continuation.empty())
+                throw std::runtime_error("Clamp-aware gaps require a fitted wave clock without continuation");
+            auto input=read(path,"outreach_clamp_gaps.tsv");
+            outreach_clamp_gaps.resize(outreach.size());
+            for (int dcd=0;dcd<2;++dcd) {
+                for (int phase=0;phase<outreach_phases;++phase) {
+                    auto& gaps=outreach_clamp_gaps[dcd*outreach_phases+phase];
+                    for (int sample=0;sample<samples;++sample) {
+                        int type,stage,position;
+                        auto& [before,after]=gaps[sample];
+                        if (!(input>>type>>stage>>position>>before>>after) || type!=dcd || stage!=phase ||
+                            position!=sample || before<1 || after<1 || before>48*hour || after>48*hour)
+                            throw std::runtime_error("Malformed clamp-aware outreach gaps");
+                    }
+                }
+            }
+            std::string extra;
+            if (input>>extra) throw std::runtime_error("Unexpected extra clamp-aware outreach gaps");
         }
         const bool positioned_outreach=std::filesystem::exists(path/"outreach_positioned.tsv");
         const bool empirical_outreach=std::filesystem::exists(path/"outreach_empirical.tsv");
@@ -6977,7 +6998,10 @@ private:
             auto draw_key=mix(allocation_key(index,wave_number,184));
             auto draw_position=draw_key%samples;
             budget=wave.programs[draw_position];
-            gap=wave.next_gap[mix(allocation_key(index,wave_number,185))%samples];
+            const auto gap_position=mix(allocation_key(index,wave_number,185))%samples;
+            const bool after_clamp=wave_clock>=schedule.arrivals[donor_id(index)].clamp;
+            gap=schedule.outreach_clamp_gaps.empty() ? wave.next_gap[gap_position] :
+                schedule.outreach_clamp_gaps[cell][gap_position][after_clamp];
             if (!schedule.outreach_ranges.empty()) {
                 const auto& range=outreach_range(index,cell,draw_key);
                 budget=range.programs;

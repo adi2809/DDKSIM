@@ -247,6 +247,20 @@ def check_single_priority_notice(binary, fixture, work, policies):
                    if row["event"] == "notice" and row["rank"] == "2"]
         assert notice == (refusal if gap == 5 else 280), (gap, refusal, notice)
 
+    gap_table = schedule/"outreach_clamp_gaps.tsv"
+    gap_table.write_text("".join("\t".join(map(str, (*cell, 120, 60))) + "\n" for cell in design))
+    for clamp, expected in ((101, 220), (100, 160)):
+        (schedule/"arrivals.tsv").write_text(f"0\t100\t{clamp}\n")
+        output = work/f"clamp_notice_gap_{clamp}"
+        result = run(binary, schedule, policy, output)
+        assert result.returncode == 0, result.stderr
+        notice, = [int(row["second"]) for row in rows(output/"initial_responses.csv")
+                   if row["event"] == "notice" and row["rank"] == "2"]
+        assert notice == expected, (clamp, notice)
+    gap_table.write_text("0\t0\t0\t120\t0\n")
+    result = run(binary, schedule, policy, work/"invalid_clamp_notice_gap")
+    assert result.returncode == 1 and "Malformed clamp-aware outreach gaps" in result.stderr, result
+
 
 def check_original_list_closure(binary, fixture, work, policies):
     schedule = work/"closure_input"
