@@ -2287,7 +2287,7 @@ enum class Kind {
     initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, primary_review_start,
     rescue_settle, ranked_batch_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
-    out_of_sequence_review, advance, priority_notice_wake, release, day_end, kidney_inventory_snapshot
+    out_of_sequence_review, advance, backup_refill, priority_notice_wake, release, day_end, kidney_inventory_snapshot
 };
 struct Event {
     Time at; Kind kind;
@@ -6474,6 +6474,12 @@ private:
         return schedule.outreach.empty() || !schedule.outreach_ranges.empty();
     }
 
+    void request_backup_refill(int index) {
+        // Let the next eligible rank request a first notice before starting a backup timer.
+        if (allocations[index].release_at<0 && schedule.outreach_continuation.empty() && limits_provisional_interest())
+            add(now,Kind::backup_refill,index);
+    }
+
     bool enough_interested_candidates(const Allocation& run,int slots) const {
         int target=policy.provisional_target*slots;
         if (target==0) return true;
@@ -7199,6 +7205,10 @@ private:
                 break;
             case Kind::ready:
             case Kind::advance: advance(i); break;
+            case Kind::backup_refill:
+                if (a.release_at<0 && !enough_interested_candidates(a,open_offer_units(a)))
+                    reschedule(i,now+policy.cadence);
+                break;
             case Kind::priority_notice_wake:
                 if (a.priority_notice_wake==now) {
                     a.priority_notice_wake=-1;
@@ -7314,9 +7324,7 @@ private:
         ++a.withdrawn_backups;
         log(index,backup,"backup_withdrawn");
         add(now,Kind::advance,index);
-        if (schedule.outreach_continuation.empty() && limits_provisional_interest() &&
-            !enough_interested_candidates(a,slots))
-            reschedule(index,now+policy.cadence);
+        request_backup_refill(index);
     }
 
     bool rescue_provisional(int index,Offer& row) {
@@ -8266,9 +8274,7 @@ private:
         clear_primary(index,primary,outcome);
         if (o.out_of_sequence) retry_out_of_sequence(index);
         advance_donor(index);
-        if (schedule.outreach_continuation.empty() && limits_provisional_interest() &&
-            !enough_interested_candidates(a,open_offer_units(a)))
-            reschedule(index,now+policy.cadence);
+        request_backup_refill(index);
     }
     const ProgramProxyCell* recorded_responses(int run,const Offer& offer) const {
         if (schedule.program_proxy.empty()) return nullptr;

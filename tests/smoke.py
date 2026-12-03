@@ -231,6 +231,22 @@ def check_single_priority_notice(binary, fixture, work, policies):
     donor, = rows(output/"donors.csv")
     assert donor["notice_waves"] == "3", donor
 
+    (schedule/"priority_anchored_notice.tsv").unlink()
+    (schedule/"arrival_information_ready.tsv").unlink()
+    fields[7] = "1"
+    policy.write_text("\t".join(fields) + "\n")
+    for gap in (5, 180):
+        (schedule/"outreach_waves.tsv").write_text("".join(
+            "\t".join(map(str, (*cell, 1, gap))) + "\n" for cell in design))
+        output = work/f"notice_after_refusal_{gap}"
+        result = run(binary, schedule, policy, output)
+        assert result.returncode == 0, result.stderr
+        refusal, = [int(row["second"]) for row in rows(output/"final_responses.csv")
+                    if row["event"] == "program_no" and row["rank"] == "1"]
+        notice, = [int(row["second"]) for row in rows(output/"initial_responses.csv")
+                   if row["event"] == "notice" and row["rank"] == "2"]
+        assert notice == (refusal if gap == 5 else 280), (gap, refusal, notice)
+
 
 def check_original_list_closure(binary, fixture, work, policies):
     schedule = work/"closure_input"
