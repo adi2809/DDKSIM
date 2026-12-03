@@ -1315,8 +1315,8 @@ struct Schedule {
                     throw std::runtime_error("Invalid scheduled EPTS band");
                 auto plan=planned_registrations.find(row);
                 if (scenario=="*") {
-                    if (listings[row].listed<=0 || plan!=planned_registrations.end())
-                        throw std::runtime_error("Shared EPTS bands apply to generated registrations");
+                    if (plan!=planned_registrations.end())
+                        throw std::runtime_error("Shared EPTS bands cannot apply to a scenario-specific registration");
                 } else if (listings[row].listed>0) {
                     if (plan==planned_registrations.end() || !plan->second.contains(scenario))
                         throw std::runtime_error("EPTS bands require a registration in this scenario");
@@ -5674,8 +5674,18 @@ private:
         auto epts_branch=schedule.epts_priority.find(policy.name);
         auto epts_background=schedule.epts_priority.find("*");
         const auto* epts=ranking_kdpi<=20 && epts_branch!=schedule.epts_priority.end() ? &epts_branch->second : nullptr;
-        const auto* generated_epts=ranking_kdpi<=20 && epts_background!=schedule.epts_priority.end()
+        const auto* shared_epts=ranking_kdpi<=20 && epts_background!=schedule.epts_priority.end()
             ? &epts_background->second : nullptr;
+        const auto epts_at=[&](const EPTSPriority* bands,int row) -> std::optional<bool> {
+            if (!bands) return std::nullopt;
+            const auto match=bands->find(row);
+            if (match==bands->end()) return std::nullopt;
+            const auto& timeline=match->second;
+            auto next=std::upper_bound(timeline.begin(),timeline.end(),now,
+                [](Time second,const auto& state){return second<state.first;});
+            if (next==timeline.begin()) return std::nullopt;
+            return std::prev(next)->second;
+        };
         for (auto& tier:ranking) tier.entries.clear();
         int ranked_count=0;
 #ifdef KIDNEY_TIER_LOOKUP_SUPPORTED
@@ -5731,21 +5741,8 @@ private:
                 std::optional<Time> credited;
                 if (credit_start!=prepared_waiting_credit)
                     credited=credit_start==zero_waiting_credit ? 0 : now-credit_start;
-                std::optional<bool> top_epts;
-                const std::vector<std::pair<Time,bool>>* timeline=nullptr;
-                if (epts) {
-                    auto changes=epts->find(i);
-                    if (changes!=epts->end()) timeline=&changes->second;
-                }
-                if (!timeline && generated_epts && state.listed_at>0) {
-                    auto changes=generated_epts->find(i);
-                    if (changes!=generated_epts->end()) timeline=&changes->second;
-                }
-                if (timeline) {
-                    auto next=std::upper_bound(timeline->begin(),timeline->end(),now,
-                        [](Time second,const auto& state){return second<state.first;});
-                    if (next!=timeline->begin()) top_epts=std::prev(next)->second;
-                }
+                auto top_epts=epts_at(epts,i);
+                if (!top_epts.has_value()) top_epts=epts_at(shared_epts,i);
                 if (state.return_epts>=0 && ranking_kdpi<=20)
                     top_epts=state.return_epts<=20;
                 const double class_age=state.modeled_return_age>=0 ? state.modeled_return_age

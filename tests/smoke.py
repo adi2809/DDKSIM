@@ -137,6 +137,36 @@ def check_dual_transport(binary, fixture, work, policies):
         "1", "right", "220"), placement
 
 
+def check_opening_epts(binary, fixture, work, policies):
+    schedule = work/"opening_epts_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("10000\t-1\t4\n")
+    (schedule/"arrivals.tsv").write_text("0\t100\t160\n0\t350\t400\n")
+    (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join("\t".join([*line.split()[:-1], "0"]) + "\n"
+                               for line in decisions.read_text().splitlines()))
+    donors = schedule/"donors.tsv"
+    donor = donors.read_text().split()
+
+    def ranks(out):
+        result = run(binary, schedule, policies, work/out)
+        assert result.returncode == 0, result.stderr
+        return [row["rank_hash"] for row in rows(work/out/"donors.csv")]
+
+    timeline = schedule/"epts_priority.tsv"
+    for kdpi in (20, 20.01):
+        donor[3] = str(kdpi)
+        donors.write_text("\t".join(donor) + "\n")
+        baseline = ranks(f"epts_prepared_{kdpi}")
+        timeline.write_text("*\t1\t0\t1\n*\t1\t350\t0\n")
+        updated = ranks(f"epts_scheduled_{kdpi}")
+        assert len(baseline) == len(updated) == 2
+        assert (updated[0] == baseline[0]) == (kdpi > 20), (updated, baseline)
+        assert updated[1] == baseline[1], (updated, baseline)
+        timeline.unlink()
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     fixture = Path(__file__).resolve().parents[1]/"examples/market"
@@ -187,6 +217,7 @@ def main():
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_dual_transport(binary, fixture, work, ordinary_policies)
+        check_opening_epts(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr
