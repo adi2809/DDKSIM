@@ -239,6 +239,7 @@ struct Schedule {
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
     std::vector<std::pair<Time,double>> primary_clamp_odds;
     double upper_primary_clamp_odds = 1.;
+    int primary_program_teams = 0;
     bool group_provisional_refusals=false;
     bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
@@ -679,6 +680,11 @@ struct Schedule {
             }
             if (primary_clamp_odds.size()<2 || primary_clamp_odds[1].first!=0)
                 throw std::runtime_error("Primary clamp odds require before-clamp and zero-second entries");
+        }
+        if (std::filesystem::exists(path/"primary_program_teams.tsv")) {
+            auto input=read(path,"primary_program_teams.tsv");
+            if (!(input>>primary_program_teams) || primary_program_teams<1 || !(input>>std::ws).eof())
+                throw std::runtime_error("Primary program teams require one positive integer");
         }
         group_provisional_refusals=std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
@@ -2099,7 +2105,7 @@ enum class Kind {
     reexecute_after_candidate_updates,
     range_reply, initial_reply, primary_reply, patient_reply, resume_acceptance, post_acceptance_check, crossmatch_done,
     rescue_program_reply, rescue_patient_reply,
-    initial_deadline, primary_deadline, backup_withdrawal, team_available, rescue_settle, ready, expire,
+    initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, rescue_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
     out_of_sequence_review, advance, release, day_end
 };
@@ -2285,6 +2291,7 @@ struct PrimaryOffer {
     std::optional<double> difficulty_odds;
     bool accelerated_refusal = false;
     bool program_proceeded = false;
+    int reviewing_program = -1;
 };
 enum class PrimaryOutcome { program_refused, patient_declined, program_deadline, patient_deadline,
                             candidate_unavailable, allocation_ended_before_contact, allocation_ended_after_contact,
@@ -2496,6 +2503,7 @@ struct Allocation : AllocationCounts {
 };
 struct ProgramWork { int run, item; int rescue_wave=0; };
 struct Program { int teams = 0; std::deque<ProgramWork> queue; };
+struct PrimaryProgram { int active = 0; std::deque<ProgramWork> queue; };
 struct Output {
     std::ofstream donors, daily, transplants, focal, events, forecast_offers, focal_status, planned_registrations, focal_closures;
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
@@ -2671,6 +2679,7 @@ public:
           closure_clocks(schedule.registration_closure_rates ? schedule.listings.size() : 0),
           urgency_versions(schedule.generated_medical_urgency ? schedule.listings.size() : 0),
           allocations(schedule.arrivals.size()), programs(data.center_location.size()),
+          primary_programs(schedule.primary_program_teams ? data.center_location.size() : 0),
           kidney_handoffs(schedule.post_acceptance_clock.active() ? schedule.arrivals.size() : 0),
           isolated_pancreas_assigned(schedule.isolated_pancreas_registrations.size()) {}
 
@@ -2819,6 +2828,7 @@ public:
                 case Kind::waiting_time_transfer: apply_waiting_time_transfer(schedule.waiting_time_transfers[e.owner]); break;
                 case Kind::day_end: save_day(); break;
                 case Kind::team_available: --programs[e.owner].teams; review(e.owner); break;
+                case Kind::primary_dispatch: dispatch_primary_reviews(e.owner); break;
                 case Kind::restore_market: restore_market(); break;
                 case Kind::donor_arrival: open_run(e.owner); break;
                 case Kind::recovery_damage: apply_recovery_damage(e.owner); break;
@@ -2902,6 +2912,7 @@ private:
     std::vector<RankTier> ranking;
     std::vector<RankEntry> rank_scratch;
     std::vector<Program> programs;
+    std::vector<PrimaryProgram> primary_programs;
     std::vector<std::array<KidneyHandoff,2>> kidney_handoffs;
     std::vector<bool> isolated_pancreas_assigned;
     std::unordered_set<int> heart_recipients_assigned, pending_heart_entries;
@@ -4165,6 +4176,7 @@ private:
         bool patient=static_cast<PrimaryPhase>(phase)==PrimaryPhase::patient_reply;
         primary.patient_reached=patient;
         if (patient) ++a.patients;
+        else if (!primary_programs.empty()) occupy_primary_team(run,side);
         auto delay=primary_lag(run,a.ranks[primary.position],patient,elapsed);
         if (delay && *delay<=primary.deadline)
             add(*delay,patient ? Kind::patient_reply : Kind::primary_reply,run,primary.position);
@@ -7352,12 +7364,57 @@ private:
         if (a.first_primary_at<0) a.first_primary_at=now;
         log(index,row,limit==hour ? "initial_primary" : "backup_promoted_to_primary");
         mark_entrant(index,row.listing,EntrantProgress::primary);
+        if (primary_programs.empty()) {
+            schedule_program_reply(index,position,side,false);
+        } else {
+            const int center=candidate(row.listing).center;
+            add(deadline,Kind::primary_deadline,index,position);
+            primary_programs[center].queue.push_back({index,position});
+            dispatch_primary_reviews(center);
+        }
+    }
+
+    void occupy_primary_team(int index,int side) {
+        auto& run=allocations[index];
+        auto& primary=run.primary[side];
+        const auto& row=run.ranks[primary.position];
+        primary.reviewing_program=candidate(row.listing).center;
+        ++primary_programs[primary.reviewing_program].active;
+    }
+
+    void dispatch_primary_reviews(int center) {
+        auto& program=primary_programs[center];
+        while (program.active<schedule.primary_program_teams && !program.queue.empty()) {
+            const auto job=program.queue.front();
+            program.queue.pop_front();
+            auto& run=allocations[job.run];
+            const int side=primary_side(run,job.item);
+            if (side<0 || now>=run.primary[side].deadline) continue;
+            occupy_primary_team(job.run,side);
+            log(job.run,run.ranks[job.item],"primary_program_review_started");
+            schedule_program_reply(job.run,job.item,side,true);
+        }
+    }
+
+    void release_primary_team(PrimaryOffer& primary) {
+        const int center=primary.reviewing_program;
+        if (center<0) return;
+        primary.reviewing_program=-1;
+        auto& program=primary_programs[center];
+        --program.active;
+        if (!program.queue.empty()) add(now,Kind::primary_dispatch,center);
+    }
+
+    void schedule_program_reply(int index,int position,int side,bool deadline_scheduled) {
+        auto& a=allocations[index];
+        auto& row=a.ranks[position];
+        const Time deadline=a.primary[side].deadline;
         auto lag=primary_lag(index,row,false);
         const auto refusal_cap=a.first_acceptance_at<0 && schedule.first_primary_refusal_cap
             ? schedule.first_primary_refusal_cap : schedule.primary_refusal_cap;
         if (refusal_cap && lag && *lag>*refusal_cap &&
                 row.program_decision<0 && !schedule.clinical.applies(DecisionStage::program,candidate(row.listing).center) &&
-                !a.restored && a.source_donor<0 && !pair && !a.en_bloc && !row.dual &&
+                !a.restored && a.source_donor<0 && !paired_offer(a,row) && !a.en_bloc && !row.dual &&
                 row.combined==CompanionOrgan::none && !row.out_of_sequence &&
                 !modeled_program_call(index,row,side,now+*lag) &&
                 (schedule.primary_clamp_odds.empty() || !modeled_program_call(index,row,side,now+*refusal_cap))) {
@@ -7365,6 +7422,7 @@ private:
             a.primary[side].accelerated_refusal=true;
         }
         if (lag && now+*lag<=deadline) add(now+*lag,Kind::primary_reply,index,position);
+        if (deadline_scheduled) return;
         if (lag && now+*lag<deadline && deadline<=schedule.horizon) {
             // A prompt program reply can close the review before its deadline.
             // Reserve its original tie order in case the review remains open.
@@ -7391,6 +7449,7 @@ private:
     void clear_primary(int index,int side,PrimaryOutcome outcome) {
         auto& run=allocations[index];
         const auto& row=run.ranks[run.primary[side].position];
+        release_primary_team(run.primary[side]);
         if (row.out_of_sequence && outcome!=PrimaryOutcome::accepted)
             log_out_of_sequence(index,row,primary_outcome_names[static_cast<std::size_t>(outcome)]);
         ++run.primary_outcomes[side][static_cast<std::size_t>(outcome)];
@@ -7573,6 +7632,7 @@ private:
         if (side<0) return;
         auto& o=a.ranks[j];
         auto& primary=a.primary[side];
+        release_primary_team(primary);
         const bool calls=primary.program_proceeded || (!primary.accelerated_refusal &&
             (o.program_decision>=0 ? o.program_decision!=0 : modeled_program_call(index,o,side,now)));
         if (!registrations[o.listing].active || !calls) {

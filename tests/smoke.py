@@ -168,6 +168,48 @@ def check_completed_final_check(binary, fixture, work, policies):
         assert "Held kidney transport" in result.stderr or "past held-kidney check" in result.stderr, result
 
 
+def check_primary_program_teams(binary, fixture, work, policies):
+    schedule = work/"primary_teams_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("800\t1\t4\n")
+    (schedule/"arrivals.tsv").write_text("0\t-60\t120\n0\t-50\t18\n")
+    donors = schedule/"donors.tsv"
+    profile = donors.read_text().split()
+    profile[1] = "1"
+    donors.write_text("\t".join(profile)+"\n")
+    (schedule/"active_allocations.tsv").write_text("2\n")
+    (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
+    (schedule/"clinical_responses.tsv").write_text("0\t-1\t-1\t-1\t12\t1\t1\n1\t-1\t-1\t-1\t8\t1\t1\n")
+    candidates = schedule/"candidates.tsv"
+    lines = [line.split("\t") for line in candidates.read_text().splitlines()]
+    lines[1][1] = lines[0][1]
+    candidates.write_text("".join("\t".join(line)+"\n" for line in lines))
+
+    active = [schedule/"active_0", schedule/"active_1"]
+    for folder in active:
+        folder.mkdir()
+    (active[0]/"allocation.tsv").write_text("0\t0\t1\t0\t50\t700\t0\t1\t0\t-1\t1\t0\n")
+    (active[0]/"index_ranks.tsv").write_text("0\t0\t1\n")
+    (active[1]/"index_ranks.tsv").write_text("1\t0\t1\n")
+
+    settings = (("independent", None, 700, ["12"]),
+                ("one_team", 1, 700, ["24"]),
+                ("queued_timeout", 1, 18, []))
+    for name, capacity, stop, expected in settings:
+        (active[1]/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t{stop}\t0\t0\t0\t-1\t0\t0\n")
+        if capacity is not None:
+            (schedule/"primary_program_teams.tsv").write_text(f"{capacity}\n")
+        output = work/f"primary_teams_{name}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        calls = [row["time"] for row in rows(output/"focal_events.csv")
+                 if row["donor"] == "1" and row["event"] == "patient_called"]
+        assert calls == expected, calls
+        if stop == 18:
+            other, = [row for row in rows(output/"donors.csv") if row["donor"]=="1"]
+            assert other["primary_timeouts"] == "1", other
+
+
 def check_primary_clamp_odds(binary, fixture, work, policies):
     schedule = work/"primary_clamp_input"
     copytree(fixture, schedule)
@@ -281,6 +323,7 @@ def main():
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
+        check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
