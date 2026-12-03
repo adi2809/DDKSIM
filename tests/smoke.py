@@ -219,6 +219,66 @@ def check_single_priority_notice(binary, fixture, work, policies):
     assert result.returncode == 1 and "Choose one priority notice mode" in result.stderr, result
 
 
+def check_grouped_initial_replies(binary, fixture, work, policies):
+    schedule = work/"grouped_initial_input"
+    copytree(fixture, schedule)
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"range_and_release.tsv").write_text("0 0\n")
+    (schedule/"reply_seconds.tsv").write_text("".join(f"{position+2}\t{position+2}\n" for position in range(128)))
+    candidates = schedule/"candidates.tsv"
+    profiles = [line.split() for line in candidates.read_text().splitlines()]
+    for profile in profiles:
+        profile[1] = profiles[0][1]
+    candidates.write_text("".join("\t".join(row)+"\n" for row in profiles))
+    (schedule/"trace_initial_responses").touch()
+    decisions = schedule/"decisions.tsv"
+    bands = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    clock = schedule/"group_initial_reply_clock"
+    interest = schedule/"group_initial_interest_draw"
+
+    def replies(trial, seed, probability):
+        decisions.write_text("".join("\t".join([*row,str(probability),".0001"])+"\n" for row in bands))
+        (schedule/"run.tsv").write_text(f"10000\t0\t{seed}\n")
+        output = work/trial
+        result = run(binary,schedule,policies,output)
+        assert result.returncode == 0, result.stderr
+        reply = [row for row in rows(output/"initial_responses.csv") if row["event"] in {"yes","no"}]
+        assert sorted(int(row["rank"]) for row in reply) == [1,2,3], (trial, reply)
+        return reply
+
+    control = replies("initial_clock_control", 4, 1)
+    assert len({row["second"] for row in control}) > 1, control
+    (schedule/"trace_initial_contacts").touch()
+    (schedule/"trace_ordinary_queue").touch()
+    traced = replies("initial_contact_trace", 4, 1)
+    assert control == traced
+    contacts = rows(work/"initial_contact_trace"/"initial_contacts.csv")
+    assert all(row["contact_size"] == "3" for row in contacts), contacts
+    started, = [row for row in contacts if row["event"] == "review_started"]
+    notices = [row for row in contacts if row["event"] == "notice"]
+    assert len(notices) == 3 and all(row["contact"] == started["contact"] for row in notices), contacts
+    waits = rows(work/"initial_contact_trace"/"ordinary_queue.csv")
+    blocked = [row["rank"] for row in waits if row["reason"] == "initial_response"]
+    assert blocked and set(blocked) <= {"1","2","3"}, waits
+
+    clock.touch()
+    shared = replies("initial_clock_shared", 4, 1)
+    first_time, = {row["second"] for row in control if row["rank"] == "1"}
+    assert {row["second"] for row in shared} == {first_time}, shared
+    clock.unlink()
+
+    observed = set()
+    for seed in range(4,12):
+        interest.unlink(missing_ok=True)
+        original = replies(f"initial_draw_control_{seed}", seed, .5)
+        observed.add(len({row["event"] for row in original}))
+        interest.touch()
+        dependent = replies(f"initial_draw_shared_{seed}", seed, .5)
+        assert len({row["event"] for row in dependent}) == 1, dependent
+    assert 2 in observed, observed
+
+
 def check_transport_clock_order(binary, fixture, work, policies):
     schedule = work/"transport_clock_input"
     copytree(fixture, schedule)
@@ -779,6 +839,7 @@ def main():
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)
         check_single_priority_notice(binary, fixture, work, ordinary_policies)
+        check_grouped_initial_replies(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)

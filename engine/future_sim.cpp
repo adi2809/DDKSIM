@@ -279,6 +279,8 @@ struct Schedule {
     bool group_provisional_refusals=false;
     bool reuse_program_refusal_screen=false;
     bool group_after_mate_placement=false;
+    bool group_initial_reply_clock=false;
+    bool group_initial_interest_draw=false;
     bool rank_active_candidates_during_holds=false;
     std::optional<std::array<double,2>> remaining_program_relation_odds;
     std::optional<std::array<std::array<double,8>,remaining_kidney_rank_limits.size()>> remaining_kidney_odds;
@@ -826,6 +828,8 @@ struct Schedule {
         }
         reuse_program_refusal_screen=std::filesystem::exists(path/"reuse_program_refusal_screen");
         group_after_mate_placement=std::filesystem::exists(path/"group_after_mate_placement");
+        group_initial_reply_clock=std::filesystem::exists(path/"group_initial_reply_clock");
+        group_initial_interest_draw=std::filesystem::exists(path/"group_initial_interest_draw");
         group_provisional_refusals=reuse_program_refusal_screen || group_after_mate_placement ||
             std::filesystem::exists(path/"group_provisional_refusals");
         rank_active_candidates_during_holds=std::filesystem::exists(path/"rank_active_candidates_during_holds");
@@ -2694,6 +2698,7 @@ struct Allocation : AllocationCounts {
     std::size_t front = 0, cursor = 0;
     int pending = 0, provisional = 0;
     std::string_view traced_queue_wait;
+    int traced_waiting_rank = 0;
 
     std::array<int,2> distinct_released_matches() const {
         return {released_runs[0],released_runs[1]==released_runs[0] ? -1 : released_runs[1]};
@@ -2713,7 +2718,7 @@ struct Output {
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
     std::ofstream rank_stage_times;
-    std::ofstream initial_responses, final_responses;
+    std::ofstream initial_responses, initial_contacts, final_responses;
     int rank_stage_threshold = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
@@ -6699,6 +6704,25 @@ private:
             ++entrant_rank_coverage[entrant_rank_band(entry.rank)][1];
     }
 
+    void trace_initial_contact(int index,int contact_index,bool started) {
+        if (!out.initial_contacts.is_open()) return;
+        const auto& run=allocations[index];
+        if (run.restored || run.source_donor>=0 || run.en_bloc || run.rescue) return;
+        const auto& contact=run.contacts[contact_index];
+        const auto emit=[&](int rank,const char* event) {
+            out.initial_contacts << policy.name << ',' << index << ',' << contact_index << ',' << contact.center
+                << ',' << now << ',' << rank << ',' << contact.rows.size() << ',' << contact.deadline << ',' << event << '\n';
+        };
+        if (started) {
+            emit(0,"review_started");
+        } else {
+            for (int position:contact.rows) {
+                const auto& offer=run.ranks[position];
+                if (!offer.dual && offer.combined==CompanionOrgan::none) emit(offer.rank,"notice");
+            }
+        }
+    }
+
     void send_notice(int index,int center,std::vector<int> rows) {
         auto& run=allocations[index];
         ++run.program_notices;
@@ -6706,6 +6730,7 @@ private:
         run.centers.insert(center);
         Time deadline=std::min(now+hour,run.expiry);
         run.contacts.push_back({center,deadline,std::move(rows),now});
+        trace_initial_contact(index,contact,false);
         add(deadline,Kind::initial_deadline,index,contact);
         programs[center].queue.emplace_back(index,contact);
         review(center);
@@ -7019,6 +7044,7 @@ private:
             if (std::none_of(c.rows.begin(),c.rows.end(),[&](int j){
                 return a.ranks[j].status==Status::awaiting && registrations[a.ranks[j].listing].active;
             })) continue;
+            trace_initial_contact(run,position,true);
             ++program.teams;
             add(now+policy.review,Kind::team_available,center);
             auto random=allocation_key(run,a.ranks[c.rows.front()].listing,100);
@@ -7044,6 +7070,12 @@ private:
                 if (response<=c.deadline) add(response,Kind::range_reply,run,position);
                 continue;
             }
+            const bool group_initial=c.rows.size()>1 && !a.restored && a.source_donor<0 && !a.en_bloc;
+            const bool group_clock=group_initial && schedule.group_initial_reply_clock;
+            const bool group_interest=group_initial && schedule.group_initial_interest_draw;
+            const double shared_interest=group_interest ?
+                draw(allocation_key(run,a.ranks[c.rows.front()].listing,290)) : 0.;
+            std::array<Time,2> grouped_reply_at{-1,-1};
             for (int j:c.rows) {
                 auto& offer=a.ranks[j];
                 if (offer.status!=Status::awaiting || !registrations[offer.listing].active ||
@@ -7051,8 +7083,13 @@ private:
                 const auto& p=data.probability(donor(run),offer.rank,offer.distance);
                 auto choice=offer_key(run,offer,101);
                 const double factor=initial_notice_rank_factor(run,offer,c.noticed_at);
-                offer.interest=draw(choice)<odds(p.provisional,center_multiplier*a.donor_interest_odds*factor);
-                Time response=initial_response_time(c,offer.rank,offer.interest,choice+1);
+                const bool ordinary=!offer.dual && offer.combined==CompanionOrgan::none;
+                const double willingness=group_interest && ordinary ? shared_interest : draw(choice);
+                offer.interest=willingness<odds(p.provisional,center_multiplier*a.donor_interest_odds*factor);
+                auto& cached=grouped_reply_at[offer.interest];
+                Time response=group_clock && ordinary && cached>=0 ? cached :
+                    initial_response_time(c,offer.rank,offer.interest,choice+1);
+                if (group_clock && ordinary) cached=response;
                 if (response<=c.deadline) add(response,Kind::initial_reply,run,j);
             }
         }
@@ -7524,12 +7561,17 @@ private:
         add(now,Kind::advance,index);
     }
 
-    void trace_queue_wait(int index,std::string_view reason) {
+    void trace_queue_wait(int index,std::string_view reason,int waiting_rank=0) {
         if (!out.ordinary_queue.is_open()) return;
         auto& run=allocations[index];
-        if (run.restored || run.source_donor>=0 || run.en_bloc || run.rescue || run.traced_queue_wait==reason) return;
+        const bool ranked=out.initial_contacts.is_open();
+        if (run.restored || run.source_donor>=0 || run.en_bloc || run.rescue ||
+            (run.traced_queue_wait==reason && (!ranked || run.traced_waiting_rank==waiting_rank))) return;
         run.traced_queue_wait=reason;
-        out.ordinary_queue << policy.name << ',' << index << ',' << now << ',' << reason << '\n';
+        run.traced_waiting_rank=waiting_rank;
+        out.ordinary_queue << policy.name << ',' << index << ',' << now << ',' << reason;
+        if (ranked) out.ordinary_queue << ',' << waiting_rank;
+        out.ordinary_queue << '\n';
     }
 
     void advance(int index) {
@@ -7560,7 +7602,7 @@ private:
             };
             if (a.front<static_cast<std::size_t>(pos) && eligible_for_out_of_sequence(index,row) &&
                     std::any_of(a.ranks.begin()+a.front,a.ranks.begin()+pos,still_ahead)) {
-                if (row.status==Status::awaiting) return trace_queue_wait(index,"initial_response");
+                if (row.status==Status::awaiting) return trace_queue_wait(index,"initial_response",row.rank);
                 if (row.status==Status::provisional ||
                     (row.status==Status::not_sent && schedule.out_of_sequence->primary_without_initial_review)) {
                     if (!offer_primary_to_available_side(index,pos,true))
@@ -7610,9 +7652,9 @@ private:
                     if (pos==a.front) ++a.front;
                     continue;
                 }
-                return trace_queue_wait(index,row.status==Status::awaiting ? "initial_response" : "priority_notice");
+                return trace_queue_wait(index,row.status==Status::awaiting ? "initial_response" : "priority_notice",row.rank);
             }
-            if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response");
+            if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response",row.rank);
             if (a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
                 row.combined==CompanionOrgan::none) {
                 if (pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
@@ -9306,7 +9348,9 @@ int main(int argc,char** argv) {
         }
         if (std::filesystem::exists(schedule_folder/"trace_ordinary_queue")) {
             output.open(output.ordinary_queue,"ordinary_queue.csv");
-            output.ordinary_queue << "scenario,donor,second,reason\n";
+            output.ordinary_queue << "scenario,donor,second,reason";
+            if (std::filesystem::exists(schedule_folder/"trace_initial_contacts")) output.ordinary_queue << ",rank";
+            output.ordinary_queue << '\n';
         }
         if (std::filesystem::exists(schedule_folder/"trace_kidney_side_stages")) {
             output.open(output.kidney_side_stages,"kidney_side_stages.csv");
@@ -9350,6 +9394,10 @@ int main(int argc,char** argv) {
         if (std::filesystem::exists(schedule_folder/"trace_initial_responses")) {
             output.open(output.initial_responses,"initial_responses.csv");
             output.initial_responses << "scenario,donor,rank,event,second\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_initial_contacts")) {
+            output.open(output.initial_contacts,"initial_contacts.csv");
+            output.initial_contacts << "scenario,donor,contact,center,second,rank,contact_size,deadline,event\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_final_responses")) {
             output.open(output.final_responses,"final_responses.csv");
