@@ -2697,7 +2697,7 @@ struct Output {
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
     std::ofstream rank_stage_times;
-    std::ofstream initial_responses;
+    std::ofstream initial_responses, final_responses;
     int rank_stage_threshold = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
@@ -6650,11 +6650,11 @@ private:
         return selected;
     }
 
-    void record_initial_response(int index,const Offer& offer,const char* event) {
-        if (!out.initial_responses.is_open() || offer.dual || offer.combined!=CompanionOrgan::none) return;
+    void record_original_offer_event(std::ofstream& stream,int index,const Offer& offer,const char* event) {
+        if (!stream.is_open() || offer.dual || offer.combined!=CompanionOrgan::none) return;
         const auto& allocation=allocations[index];
         if (allocation.restored || allocation.source_donor>=0 || allocation.en_bloc || allocation.rescue) return;
-        out.initial_responses << policy.name << ',' << index << ',' << offer.rank << ',' << event << ',' << now << '\n';
+        stream << policy.name << ',' << index << ',' << offer.rank << ',' << event << ',' << now << '\n';
     }
 
     void notify_rank(int index,int position) {
@@ -6668,7 +6668,7 @@ private:
             run.deepest_notice[phase]=std::max(run.deepest_notice[phase],entry.rank);
         }
         stage(run,entry,Status::awaiting);
-        record_initial_response(index,entry,"notice");
+        record_original_offer_event(out.initial_responses,index,entry,"notice");
         record_rank_reach(index,entry,RankReach::noticed);
         log(index,entry,"electronic_notice");
         mark_entrant(index,entry.listing,EntrantProgress::noticed);
@@ -7077,7 +7077,7 @@ private:
                     auto& o=a.ranks[row];
                     if (o.status!=Status::awaiting) continue;
                     o.initial_refused=event.kind==Kind::range_reply && registrations[o.listing].active;
-                    if (o.initial_refused) record_initial_response(i,o,"no");
+                    if (o.initial_refused) record_original_offer_event(out.initial_responses,i,o,"no");
                     stage(a,o,Status::no);
                     log(i,o,event.kind==Kind::range_reply ? "range_refused" : "initial_deadline");
                     ++closed;
@@ -7100,7 +7100,7 @@ private:
                 const bool active=registrations[o.listing].active;
                 bool yes=o.interest && active;
                 o.initial_refused=!o.interest && active;
-                if (active) record_initial_response(i,o,yes ? "yes" : "no");
+                if (active) record_original_offer_event(out.initial_responses,i,o,yes ? "yes" : "no");
                 stage(a,o,yes ? Status::provisional : Status::no);
                 log(i,o,yes ? "provisional_yes" : "candidate_declined_at_review");
                 if (yes) {
@@ -7829,6 +7829,7 @@ private:
             ++primary_rank_outcomes[primary.outcome_group].opened;
         }
         stage(a,row,Status::primary);
+        record_original_offer_event(out.final_responses,index,row,"primary");
         record_rank_reach(index,row,RankReach::primary);
         record_kidney_progress(index,side,KidneyProgress::primary,pair);
         const int original=donor_id(index);
@@ -8194,6 +8195,7 @@ private:
                 odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
             if (draw(offer_key(index,offer,105))<chance) continue;
             stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
+            record_original_offer_event(out.final_responses,index,offer,"grouped_no");
             log(index,offer,"grouped_provisional_refusal");
         }
     }
@@ -8221,6 +8223,7 @@ private:
             (primary.offered_sides ? primary.accepted_sides!=0 : program_agrees(side)));
         if (!registrations[o.listing].active || !calls) {
             if (registrations[o.listing].active) {
+                record_original_offer_event(out.final_responses,index,o,"program_no");
                 if (!primary.offered_sides) group_program_refusal(index,j);
                 decline(index,j,primary,PrimaryOutcome::program_refused,"program_declined_primary");
             } else decline(index,j,primary,PrimaryOutcome::candidate_unavailable,"patient_unavailable");
@@ -8240,6 +8243,7 @@ private:
         }
         ++a.patients;
         ++a.actionable_offers;
+        if (!primary.patient_reached) record_original_offer_event(out.final_responses,index,o,"patient_called");
         if (!primary.patient_reached && primary.outcome_group>=0)
             ++primary_rank_outcomes[primary.outcome_group].patient_called;
         primary.patient_reached=true;
@@ -8287,7 +8291,11 @@ private:
             if (policy.focal_action) accept=policy.focal_action==1;
             first_focal_reply=false;
         }
-        if (!accept) { decline(index,j,*primary,PrimaryOutcome::patient_declined,"patient_declined"); return; }
+        if (!accept) {
+            record_original_offer_event(out.final_responses,index,o,"patient_no");
+            decline(index,j,*primary,PrimaryOutcome::patient_declined,"patient_declined");
+            return;
+        }
         if (primary->offered_sides) primary->batch_consent=true;
         else accept_patient(index,j,primary->side);
     }
@@ -8329,6 +8337,7 @@ private:
             a.accepted_program[side]=candidate(o.listing).center;
         record_kidney_progress(index,side,KidneyProgress::accepted,pair);
         record_rank_reach(index,o,RankReach::accepted);
+        record_original_offer_event(out.final_responses,index,o,"accepted");
         if (o.combined==CompanionOrgan::none) {
             auto& primary=*find_primary(a,j);
             primary.side=side;
@@ -9198,6 +9207,10 @@ int main(int argc,char** argv) {
         if (std::filesystem::exists(schedule_folder/"trace_initial_responses")) {
             output.open(output.initial_responses,"initial_responses.csv");
             output.initial_responses << "scenario,donor,rank,event,second\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_final_responses")) {
+            output.open(output.final_responses,"final_responses.csv");
+            output.final_responses << "scenario,donor,rank,event,second\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_rank_stage_time.tsv")) {
             auto config=read(schedule_folder,"trace_rank_stage_time.tsv");

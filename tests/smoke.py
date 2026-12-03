@@ -610,6 +610,7 @@ def main():
         (trace_fixture/"trace_provisional_progress").touch()
         (trace_fixture/"trace_rank_stage_time.tsv").write_text("2\n")
         (trace_fixture/"trace_initial_responses").touch()
+        (trace_fixture/"trace_final_responses").touch()
         trace_output = work/"frontier_output"
         result = run(binary, trace_fixture, ordinary_policies, trace_output)
         assert result.returncode == 0, result.stderr
@@ -638,6 +639,13 @@ def main():
             pair = [row for row in responses if row["rank"] == rank]
             assert [row["event"] for row in pair] == ["notice", "yes"], pair
             assert 0 <= int(pair[1]["second"]) - int(pair[0]["second"]) <= 3600, pair
+
+        decisions = rows(trace_output/"final_responses.csv")
+        for rank in ("1", "2"):
+            decision = [row for row in decisions if row["rank"] == rank]
+            assert [row["event"] for row in decision] == ["primary", "patient_called", "accepted"], decision
+            dates = [int(row["second"]) for row in decision]
+            assert dates == sorted(dates), decision
 
         interest_fixture = work/"interest_by_notice_phase_input"
         copytree(trace_fixture, interest_fixture)
