@@ -7950,8 +7950,8 @@ private:
             const bool at_same_hospital=origin && origin->center==destination.center;
             const int distance=static_cast<int>(nautical_miles(origin ? origin->location : donor(run).location,
                                                                destination.location));
-            const auto delay=schedule.post_acceptance_clock.sample(distance,now-clamp,random);
             const Time departure=at_same_hospital ? handoff.available_at : std::max({now,clamp,handoff.available_at});
+            const auto delay=schedule.post_acceptance_clock.sample(distance,departure-clamp,random);
             const Time check_in=at_same_hospital ? handoff.available_at : departure+delay.to_check_in;
             match.accepted_clocks[kidney]={departure,check_in,0,profile};
             return delay.after_check_in;

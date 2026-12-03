@@ -137,6 +137,40 @@ def check_dual_transport(binary, fixture, work, policies):
         "1", "right", "220"), placement
 
 
+def check_transport_clock_order(binary, fixture, work, policies):
+    schedule = work/"transport_clock_input"
+    copytree(fixture, schedule)
+    hour = 3600
+    (schedule/"run.tsv").write_text(f"{12*hour}\t0\t4\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    delays = [(6*hour,2*hour)] + [(hour,hour)]*3
+    (schedule/"post_acceptance_clock.tsv").write_text("".join(
+        f"{band}\t{phase}\t{check_in}\t{preparation}\n"
+        for band in range(4) for phase,(check_in,preparation) in enumerate(delays) for _ in range(128)))
+    policy = work/"transport_clock_policy.tsv"
+    settings = policies.read_text().split()
+    settings[8] = "120"
+    policy.write_text("\t".join(settings)+"\n")
+
+    def placement(name, arrival, clamp):
+        (schedule/"arrivals.tsv").write_text(f"0\t{arrival}\t{clamp}\n")
+        output = work/name
+        result = run(binary, schedule, policy, output)
+        assert result.returncode == 0, result.stderr
+        transplant, = rows(output/"transplants.csv")
+        return transplant
+
+    clamp = int(placement("clock_probe",100,160)["patient_acceptance_second"])
+    first = placement("at_clamp",100,clamp)
+    later = placement("one_second_after_clamp",101,clamp)
+    assert first["person"] == later["person"]
+    assert int(first["patient_acceptance_second"]) == clamp
+    assert int(later["patient_acceptance_second"]) == clamp+1
+    for row in (first,later):
+        assert int(row["hospital_check_in_second"]) == clamp+6*hour, row
+        assert int(row["absolute_second"]) == clamp+8*hour, row
+
+
 def check_completed_final_check(binary, fixture, work, policies):
     schedule = work/"completed_check_input"
     copytree(fixture, schedule)
@@ -461,6 +495,7 @@ def main():
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_dual_transport(binary, fixture, work, ordinary_policies)
+        check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)

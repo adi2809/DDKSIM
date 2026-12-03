@@ -67,35 +67,54 @@ struct PostAcceptanceDelay { Time to_check_in, after_check_in; };
 
 class PostAcceptanceClock {
     static constexpr std::array distance_edges{50,250,500};
-    static constexpr std::array<Time,3> acceptance_age_edges{0,6*hour,12*hour};
-    static constexpr int phases=acceptance_age_edges.size()+1;
-    std::vector<PostAcceptanceDelay> delays;
+    static constexpr std::array<Time,4> ages{0,3*hour,9*hour,18*hour};
+    static constexpr std::size_t phases=ages.size();
+    struct Milestones { Time check_in, surgery_ready; };
+    std::vector<Milestones> clocks;
 public:
     explicit PostAcceptanceClock(const Path& root) {
         const char* name="post_acceptance_clock.tsv";
         if (!std::filesystem::exists(root/name)) return;
         auto input=read(root,name);
         for (std::size_t band=0;band<=distance_edges.size();++band) {
-            for (int phase=0;phase<phases;++phase) {
+            for (std::size_t phase=0;phase<phases;++phase) {
                 for (int i=0;i<samples;++i) {
-                    std::size_t group;
-                    int marked_phase;
+                    std::size_t group, marked_phase;
                     PostAcceptanceDelay delay{};
                     if (!(input>>group>>marked_phase>>delay.to_check_in>>delay.after_check_in) ||
                         group!=band || marked_phase!=phase || delay.to_check_in<0 || delay.to_check_in>72*hour ||
                         delay.after_check_in<=0 || delay.after_check_in>48*hour)
                         throw std::runtime_error("Invalid kidney post-acceptance timing table");
-                    delays.push_back(delay);
+                    // Keep the same draw across age groups. Absolute clock times
+                    // must advance or hold when departure moves later.
+                    Time check_in=ages[phase]+delay.to_check_in;
+                    Time surgery_ready=check_in+delay.after_check_in;
+                    if (phase>0) {
+                        const auto& earlier=clocks[clocks.size()-samples];
+                        check_in=std::max(check_in,earlier.check_in);
+                        surgery_ready=std::max(check_in+delay.after_check_in,earlier.surgery_ready);
+                    }
+                    clocks.push_back({check_in,surgery_ready});
                 }
             }
         }
         if (!(input>>std::ws).eof()) throw std::runtime_error("Extra kidney post-acceptance timing rows");
     }
-    bool active() const { return !delays.empty(); }
-    PostAcceptanceDelay sample(int distance,Time recovery_age,std::uint64_t random) const {
+    bool active() const { return !clocks.empty(); }
+    PostAcceptanceDelay sample(int distance,Time departure_age,std::uint64_t random) const {
         auto band=std::lower_bound(distance_edges.begin(),distance_edges.end(),distance)-distance_edges.begin();
-        auto phase=std::lower_bound(acceptance_age_edges.begin(),acceptance_age_edges.end(),recovery_age)-acceptance_age_edges.begin();
-        return delays[(phases*band+phase)*samples+mix(random)%samples];
+        const auto age=std::clamp(departure_age,ages.front(),ages.back());
+        const auto phase=std::lower_bound(ages.begin(),ages.end(),age)-ages.begin();
+        const auto index=(phases*band+phase)*samples+mix(random)%samples;
+        auto clock=clocks[index];
+        if (phase>0 && age<ages[phase]) {
+            const auto& earlier=clocks[index-samples];
+            const auto offset=age-ages[phase-1];
+            const auto span=ages[phase]-ages[phase-1];
+            clock.check_in=earlier.check_in+(clock.check_in-earlier.check_in)*offset/span;
+            clock.surgery_ready=earlier.surgery_ready+(clock.surgery_ready-earlier.surgery_ready)*offset/span;
+        }
+        return {clock.check_in-age,clock.surgery_ready-clock.check_in};
     }
 };
 
