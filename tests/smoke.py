@@ -305,6 +305,28 @@ def check_information_and_review_start(binary, fixture, work, policies):
     assert invalid.returncode == 1 and "Invalid donor information-ready time" in invalid.stderr, invalid
 
 
+def check_quality_specific_clamp_odds(binary, fixture, work, policies):
+    schedule = work/"clamp_quality_input"
+    copytree(fixture, schedule)
+    (schedule/"arrivals.tsv").write_text("0\t100\t100\n")
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join(
+        "\t".join([*line.split()[:-1], "0.5"]) + "\n" for line in decisions.read_text().splitlines()))
+    odds = schedule/"primary_clamp_odds_by_kdpi.tsv"
+    odds.write_text("85\t-1\t1\n85\t0\t1e8\n100\t-1\t1\n100\t0\t1e-8\n")
+    for kdpi,expected in ((85,"patient_called"),(86,"program_declined_primary")):
+        (schedule/"arrival_kdpi.tsv").write_text(f"0\t{kdpi}\n")
+        output = work/f"clamp_quality_{kdpi}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        events = rows(output/"focal_events.csv")
+        assert [row["event"] for row in events if row["event"] in
+                ("patient_called","program_declined_primary")] == [expected], events
+    odds.write_text("85\t-1\t1\n85\t0\t1\n")
+    invalid = run(binary, schedule, policies, work/"clamp_quality_incomplete")
+    assert invalid.returncode == 1 and "through 100" in invalid.stderr, invalid
+
+
 def check_truncated_backup_rates(binary, fixture, work, policies):
     schedule = work/"backup_rates_input"
     copytree(fixture, schedule)
@@ -420,6 +442,7 @@ def main():
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_information_and_review_start(binary, fixture, work, ordinary_policies)
+        check_quality_specific_clamp_odds(binary, fixture, work, ordinary_policies)
         check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)

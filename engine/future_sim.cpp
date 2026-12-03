@@ -216,6 +216,12 @@ constexpr std::array phase_response_rank_limits{1,5,30,100,500,1000,5000};
 constexpr std::array range_reach_size_limits{3,10};
 constexpr std::array targeted_rank_limits{1000,2500,5000,10000};
 
+struct ClampOddsByQuality {
+    double maximum_kdpi;
+    std::vector<std::pair<Time,double>> bands;
+    double upper_multiplier = 1.;
+};
+
 struct Schedule {
     ForecastStart forecast;
     ClinicalResponses clinical;
@@ -238,8 +244,11 @@ struct Schedule {
     bool remaining_phase_rates_as_recorded=false;
     std::optional<std::array<double,4>> deep_first_difficulty_odds, deep_remaining_difficulty_odds;
     std::optional<Time> primary_refusal_cap, first_primary_refusal_cap;
-    std::vector<std::pair<Time,double>> primary_clamp_odds;
-    double upper_primary_clamp_odds = 1.;
+    std::vector<ClampOddsByQuality> primary_clamp_odds;
+    const ClampOddsByQuality& clamp_odds_for(double kdpi) const {
+        const auto group=std::ranges::lower_bound(primary_clamp_odds,kdpi,{},&ClampOddsByQuality::maximum_kdpi);
+        return group==primary_clamp_odds.end() ? primary_clamp_odds.back() : *group;
+    }
     int primary_program_teams = 0;
     Time primary_review_start_delay = 0;
     bool group_provisional_refusals=false;
@@ -669,19 +678,36 @@ struct Schedule {
                 throw std::runtime_error(std::string("Invalid review delay in ")+file);
             *cap=value;
         }
-        if (std::filesystem::exists(path/"primary_clamp_odds.tsv")) {
-            auto input=read(path,"primary_clamp_odds.tsv");
+        const bool use_clamp_odds=std::filesystem::exists(path/"primary_clamp_odds.tsv");
+        const bool use_clamp_odds_by_kdpi=std::filesystem::exists(path/"primary_clamp_odds_by_kdpi.tsv");
+        if (use_clamp_odds && use_clamp_odds_by_kdpi)
+            throw std::runtime_error("Supply one primary clamp odds table");
+        if (use_clamp_odds || use_clamp_odds_by_kdpi) {
+            auto input=read(path,use_clamp_odds_by_kdpi ? "primary_clamp_odds_by_kdpi.tsv" : "primary_clamp_odds.tsv");
             while ((input>>std::ws) && !input.eof()) {
+                double maximum_kdpi=100.;
                 Time start;
                 double multiplier;
-                if (!(input>>start>>multiplier) || !std::isfinite(multiplier) || multiplier<=0 ||
-                    (primary_clamp_odds.empty() ? start!=-1 : start<=primary_clamp_odds.back().first))
+                if ((use_clamp_odds_by_kdpi && !(input>>maximum_kdpi)) ||
+                    !(input>>start>>multiplier) || !std::isfinite(multiplier) || multiplier<=0 ||
+                    !std::isfinite(maximum_kdpi) || maximum_kdpi<0 || maximum_kdpi>100)
                     throw std::runtime_error("Invalid primary clamp odds");
-                primary_clamp_odds.emplace_back(start,multiplier);
-                upper_primary_clamp_odds=std::max(upper_primary_clamp_odds,multiplier);
+                if (primary_clamp_odds.empty() || maximum_kdpi!=primary_clamp_odds.back().maximum_kdpi) {
+                    if (!primary_clamp_odds.empty() && maximum_kdpi<=primary_clamp_odds.back().maximum_kdpi)
+                        throw std::runtime_error("Primary clamp odds require increasing KDPI limits");
+                    primary_clamp_odds.push_back({maximum_kdpi,{}});
+                }
+                auto& group=primary_clamp_odds.back();
+                if (group.bands.empty() ? start!=-1 : start<=group.bands.back().first)
+                    throw std::runtime_error("Invalid primary clamp odds");
+                group.bands.emplace_back(start,multiplier);
+                group.upper_multiplier=std::max(group.upper_multiplier,multiplier);
             }
-            if (primary_clamp_odds.size()<2 || primary_clamp_odds[1].first!=0)
-                throw std::runtime_error("Primary clamp odds require before-clamp and zero-second entries");
+            if (primary_clamp_odds.empty() || primary_clamp_odds.back().maximum_kdpi!=100.)
+                throw std::runtime_error("Primary clamp odds must cover KDPI through 100");
+            for (const auto& group:primary_clamp_odds)
+                if (group.bands.size()<2 || group.bands[1].first!=0)
+                    throw std::runtime_error("Primary clamp odds require before-clamp and zero-second entries");
         }
         if (std::filesystem::exists(path/"primary_program_teams.tsv")) {
             auto input=read(path,"primary_program_teams.tsv");
@@ -7680,7 +7706,8 @@ private:
             const Time clamp=schedule.arrivals[donor_id(index)].clamp;
             const Time cold=std::max<Time>(0,reply_at-clamp);
             const Time band_time=reply_at<clamp ? -1 : cold;
-            const auto next=std::ranges::upper_bound(schedule.primary_clamp_odds,band_time,{},&std::pair<Time,double>::first);
+            const auto& bands=schedule.clamp_odds_for(donor(index).kdpi).bands;
+            const auto next=std::ranges::upper_bound(bands,band_time,{},&std::pair<Time,double>::first);
             chance=odds(chance,std::prev(next)->second);
         }
         return draw(offer_key(index,o,105))<chance;
@@ -7720,7 +7747,7 @@ private:
             // Bound the odds over every clamp band the later review could reach.
             const double base_chance=odds(base_program_call_probability(index,offer),adjustment);
             const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
-                odds(base_chance,schedule.upper_primary_clamp_odds);
+                odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
             if (draw(offer_key(index,offer,105))<chance) continue;
             stage(run,offer,Status::no);
             log(index,offer,"grouped_provisional_refusal");
