@@ -82,6 +82,7 @@ struct Arrival {
     int typing_profile = -1;
     std::optional<Time> information_ready{};
     std::optional<std::array<double,2>> kidney_difficulty{};
+    std::optional<Location> kidney_transport_origin{};
 };
 constexpr Time hepatitis_reply_window=3600;
 struct HepatitisReply { Time delay; bool accept; };
@@ -1756,6 +1757,21 @@ struct Schedule {
             if (!(file>>std::ws).eof())
                 throw std::runtime_error("Unexpected generated kidney donor weights");
         }
+        if (std::filesystem::exists(path/"arrival_kidney_transport_origins.tsv")) {
+            if (!post_acceptance_clock.active())
+                throw std::runtime_error("Donor kidney transport origins require staged kidney transport");
+            auto file=read(path,"arrival_kidney_transport_origins.tsv");
+            int run,previous=restored_count()-1;
+            Location origin{};
+            while (file>>std::ws && !file.eof()) {
+                if (!(file>>run>>origin.lon>>origin.lat) || run<=previous || static_cast<std::size_t>(run)>=arrivals.size() ||
+                    !std::isfinite(origin.lon) || !std::isfinite(origin.lat) ||
+                    std::abs(origin.lon)>180 || std::abs(origin.lat)>90)
+                    throw std::runtime_error("Invalid generated donor kidney transport origin");
+                arrivals[run].kidney_transport_origin=origin;
+                previous=run;
+            }
+        }
         if (std::filesystem::exists(path/"arrival_kidney_origins.tsv")) {
             auto file=read(path,"arrival_kidney_origins.tsv");
             int run;
@@ -2680,11 +2696,15 @@ struct KidneyHandoff {
     int destination_profile=-1;
     bool trip_underway=false;
 };
+enum class KidneyTransportOrigin { restored, archive, supplied, handoff, same_hospital };
+constexpr std::array kidney_transport_origins{"restored","archive","supplied","handoff","same_hospital"};
 struct AcceptedKidneyClock {
     Time departure=0, check_in=0, final_check=0;
     int destination_profile=-1;
     int recorded_final_check=-1;
     bool final_check_passed=false;
+    int transport_distance_nm=-1;
+    KidneyTransportOrigin transport_origin=KidneyTransportOrigin::restored;
     bool active() const { return destination_profile>=0; }
 };
 struct HepatitisReview {
@@ -2825,6 +2845,7 @@ struct Output {
     std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
     std::ofstream provisional_progress, ordinary_queue, kidney_side_stages;
     std::ofstream clamp_pending_notice;
+    std::ofstream kidney_transport;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -8764,16 +8785,22 @@ private:
         const int profile=current_profile(offer.listing);
         const auto& destination=data.candidates[profile];
         const auto random=offer_key(run,offer,111);
+        const auto& initial_origin=schedule.arrivals[root].kidney_transport_origin;
         auto plan_transport = [&](int kidney) {
             const auto& handoff=kidney_handoffs[root][kidney];
             const auto* origin=handoff.destination_profile>=0 ? &data.candidates[handoff.destination_profile] : nullptr;
             const bool at_same_hospital=origin && origin->center==destination.center;
-            const int distance=static_cast<int>(nautical_miles(origin ? origin->location : donor(run).location,
-                                                               destination.location));
+            const Location start=origin ? origin->location : initial_origin.value_or(donor(run).location);
+            const int distance=static_cast<int>(nautical_miles(start,destination.location));
             const Time departure=at_same_hospital ? handoff.available_at : std::max({now,clamp,handoff.available_at});
             const auto delay=schedule.post_acceptance_clock.sample(distance,departure-clamp,random);
             const Time check_in=at_same_hospital ? handoff.available_at : departure+delay.to_check_in;
             match.accepted_clocks[kidney]={departure,check_in,0,profile};
+            auto& clock=match.accepted_clocks[kidney];
+            clock.transport_distance_nm=at_same_hospital ? 0 : distance;
+            clock.transport_origin=at_same_hospital ? KidneyTransportOrigin::same_hospital :
+                origin ? KidneyTransportOrigin::handoff :
+                initial_origin ? KidneyTransportOrigin::supplied : KidneyTransportOrigin::archive;
             return delay.after_check_in;
         };
         Time recipient_preparation=plan_transport(side);
@@ -9165,6 +9192,15 @@ private:
             out.transplants.precision(precision);
         }
         out.transplants << '\n';
+        if (out.kidney_transport.is_open() && clock.active()) {
+            for (int physical=side;physical<=(pair ? 1 : side);++physical) {
+                const auto& trip=a.accepted_clocks[physical];
+                out.kidney_transport << policy.name << ',' << donor_id(index) << ','
+                    << (physical==0 ? "left" : "right") << ',' << o.listing << ',' << now << ','
+                    << trip.departure << ',' << trip.check_in << ',' << trip.transport_distance_nm << ','
+                    << kidney_transport_origins[static_cast<std::size_t>(trip.transport_origin)] << '\n';
+            }
+        }
         if (out.placed_notice_order.is_open() && !a.restored && a.source_donor<0 && !pair && sides(index)==3 &&
             o.combined==CompanionOrgan::none) {
             constexpr std::array order{"none","before","after"};
@@ -9556,6 +9592,10 @@ int main(int argc,char** argv) {
             output.primary_rank_outcomes << "scenario,minimum_rank,maximum_rank,other_kidney,opened,patient_called,difficult_side";
             for (const auto* field:primary_outcome_names) output.primary_rank_outcomes << ',' << field;
             output.primary_rank_outcomes << ",pending\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_kidney_transport")) {
+            output.open(output.kidney_transport,"kidney_transport.csv");
+            output.kidney_transport << "scenario,donor,side,listing,surgery,departure,check_in,transport_distance_nm,origin\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_primary_program_starts")) {
             output.open(output.primary_program_starts,"primary_program_starts.csv");

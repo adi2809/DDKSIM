@@ -406,6 +406,54 @@ def check_transport_clock_order(binary, fixture, work, policies):
         assert int(row["absolute_second"]) == clamp+8*hour, row
 
 
+def check_arrival_transport_origin(binary, fixture, work, policies):
+    schedule = work/"transport_origin_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    clock = schedule/"post_acceptance_clock.tsv"
+    clock.write_text("".join(
+        f"{band}\t{phase}\t{100*(band+1)}\t50\n"
+        for band in range(4) for phase in range(4) for _ in range(128)))
+    origin_input = schedule/"arrival_kidney_transport_origins.tsv"
+
+    def measure(name):
+        output = work/name
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        operation, = rows(output/"transplants.csv")
+        trip, = rows(output/"kidney_transport.csv")
+        assert (trip["listing"], trip["side"], trip["surgery"], trip["check_in"]) == (
+            operation["listing"], operation["side"], operation["absolute_second"], operation["hospital_check_in_second"])
+        return operation, trip
+
+    original = work/"transport_origin_untraced"
+    result = run(binary, schedule, policies, original)
+    assert result.returncode == 0, result.stderr
+    assert not (original/"kidney_transport.csv").exists()
+    (schedule/"trace_kidney_transport").touch()
+    archive_operation, archive = measure("transport_origin_archive")
+    assert [archive_operation] == rows(original/"transplants.csv")
+    assert (archive["origin"], archive["transport_distance_nm"]) == ("archive", "0"), archive
+
+    origin_input.write_text("0\t90\t0\n")
+    supplied_operation, supplied = measure("transport_origin_supplied")
+    assert supplied["origin"] == "supplied" and int(supplied["transport_distance_nm"]) > 500, supplied
+    for field in ("listing", "matched_rank", "distance_nm", "patient_acceptance_second"):
+        assert archive_operation[field] == supplied_operation[field], (archive_operation, supplied_operation)
+    assert archive["departure"] == supplied["departure"], (archive, supplied)
+    assert int(archive["check_in"]) - int(archive["departure"]) == 100, archive
+    assert int(supplied["check_in"]) - int(supplied["departure"]) == 400, supplied
+
+    for name, values in (("duplicate", "0 90 0\n0 0 0\n"), ("invalid", "0 0 91\n")):
+        origin_input.write_text(values)
+        result = run(binary, schedule, policies, work/f"transport_origin_{name}")
+        assert result.returncode == 1 and "Invalid generated donor kidney transport origin" in result.stderr, result
+    origin_input.write_text("0\t90\t0\n")
+    clock.unlink()
+    result = run(binary, schedule, policies, work/"transport_origin_no_clock")
+    assert result.returncode == 1 and "require staged kidney transport" in result.stderr, result
+
+
 def check_completed_final_check(binary, fixture, work, policies):
     schedule = work/"completed_check_input"
     copytree(fixture, schedule)
@@ -1148,6 +1196,7 @@ def main():
         check_arrival_kidney_difficulty(binary, fixture, work, ordinary_policies)
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
+        check_arrival_transport_origin(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)
         check_single_priority_notice(binary, fixture, work, ordinary_policies)
         check_original_list_closure(binary, fixture, work, ordinary_policies)
