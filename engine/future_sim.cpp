@@ -2525,8 +2525,9 @@ struct FirstAcceptanceFrontier {
 };
 
 constexpr std::array provisional_rank_limits{100,499,1999};
+enum class ProvisionalClosure { other, withdrawal, grouped_refusal };
 struct ProvisionalProgress {
-    int entered = 0, promoted = 0, withdrawn = 0, closed_unavailable = 0, closed_other = 0;
+    int entered = 0, promoted = 0, withdrawn = 0, grouped_refused = 0, closed_unavailable = 0, closed_other = 0;
 };
 using ProvisionalProgressByRank = std::array<ProvisionalProgress,provisional_rank_limits.size()+1>;
 
@@ -6212,7 +6213,7 @@ private:
             -provisional_rank_limits.begin();
     }
 
-    void stage(Allocation& a, Offer& o, Status next, bool withdrawal=false) {
+    void stage(Allocation& a, Offer& o, Status next, ProvisionalClosure closure=ProvisionalClosure::other) {
         const bool entering=next==Status::provisional && o.status!=Status::provisional;
         const bool leaving=next!=Status::provisional && o.status==Status::provisional;
         if ((entering || leaving) && out.provisional_progress.is_open() && !a.restored &&
@@ -6221,7 +6222,8 @@ private:
             auto& counts=(*a.provisional_progress)[provisional_rank_band(o.rank)];
             if (entering) ++counts.entered;
             else if (next==Status::primary) ++counts.promoted;
-            else if (withdrawal) ++counts.withdrawn;
+            else if (closure==ProvisionalClosure::withdrawal) ++counts.withdrawn;
+            else if (closure==ProvisionalClosure::grouped_refusal) ++counts.grouped_refused;
             else if (!registrations[o.listing].active) ++counts.closed_unavailable;
             else ++counts.closed_other;
         }
@@ -6247,7 +6249,8 @@ private:
             const int lower=band==0 ? 1 : provisional_rank_limits[band-1]+1;
             out.provisional_progress << policy.name << ',' << index << ',' << at << ',' << run.expiry << ',' << finished << ','
                 << placed << ',' << expired << ',' << transferred << ',' << lower << ',' << counts.entered << ','
-                << counts.promoted << ',' << counts.withdrawn << ',' << counts.closed_unavailable << ',' << counts.closed_other
+                << counts.promoted << ',' << counts.withdrawn << ',' << counts.grouped_refused << ','
+                << counts.closed_unavailable << ',' << counts.closed_other
                 << ',' << awaiting[band][0] << ',' << awaiting[band][1] << ',' << awaiting[band][2] << '\n';
         }
         run.provisional_progress.reset();
@@ -7056,7 +7059,7 @@ private:
         // This optional estimate describes provisional entries with earlier
         // candidates still in consideration. It is not a Policy 5.4.D offer.
         if (ahead<slots) return;
-        stage(a,backup,Status::no,true);
+        stage(a,backup,Status::no,ProvisionalClosure::withdrawal);
         ++a.withdrawn_backups;
         log(index,backup,"backup_withdrawn");
         add(now,Kind::advance,index);
@@ -8082,7 +8085,7 @@ private:
             const double chance=schedule.primary_clamp_odds.empty() ? base_chance :
                 odds(base_chance,schedule.clamp_odds_for(donor(index).kdpi).upper_multiplier);
             if (draw(offer_key(index,offer,105))<chance) continue;
-            stage(run,offer,Status::no);
+            stage(run,offer,Status::no,ProvisionalClosure::grouped_refusal);
             log(index,offer,"grouped_provisional_refusal");
         }
     }
@@ -9051,7 +9054,7 @@ int main(int argc,char** argv) {
         if (std::filesystem::exists(schedule_folder/"trace_provisional_progress")) {
             output.open(output.provisional_progress,"provisional_progress.csv");
             output.provisional_progress << "scenario,donor,observed_at,allocation_deadline,finished,placed,expired,transferred,minimum_rank,entered,"
-                << "promoted,withdrawn,closed_unavailable,closed_other,waiting_active,waiting_held,waiting_inactive\n";
+                << "promoted,withdrawn,grouped_refused,closed_unavailable,closed_other,waiting_active,waiting_held,waiting_inactive\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
             auto config=read(schedule_folder,"trace_original_rank_head.tsv");

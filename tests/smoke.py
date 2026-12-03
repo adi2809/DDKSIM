@@ -588,7 +588,7 @@ def main():
             assert (trace_output/name).read_bytes() == (standard_output/name).read_bytes(), name
         provisional, = rows(trace_output/"provisional_progress.csv")
         assert (provisional["finished"], provisional["placed"], provisional["promoted"]) == ("1", "2", "2"), provisional
-        endpoints = ("promoted", "withdrawn", "closed_unavailable", "closed_other",
+        endpoints = ("promoted", "withdrawn", "grouped_refused", "closed_unavailable", "closed_other",
                      "waiting_active", "waiting_held", "waiting_inactive")
         assert int(provisional["entered"]) == sum(int(provisional[name]) for name in endpoints), provisional
         frontier, = rows(trace_output/"first_acceptance_frontier.csv")
