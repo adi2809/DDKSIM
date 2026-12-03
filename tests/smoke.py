@@ -580,11 +580,17 @@ def main():
         trace_fixture = work/"frontier_input"
         copytree(fixture, trace_fixture)
         (trace_fixture/"trace_first_acceptance_frontier").touch()
+        (trace_fixture/"trace_provisional_progress").touch()
         trace_output = work/"frontier_output"
         result = run(binary, trace_fixture, ordinary_policies, trace_output)
         assert result.returncode == 0, result.stderr
         for name in ("donors.csv", "transplants.csv", "waitlist.csv"):
             assert (trace_output/name).read_bytes() == (standard_output/name).read_bytes(), name
+        provisional, = rows(trace_output/"provisional_progress.csv")
+        assert (provisional["finished"], provisional["placed"], provisional["promoted"]) == ("1", "2", "2"), provisional
+        endpoints = ("promoted", "withdrawn", "closed_unavailable", "closed_other",
+                     "waiting_active", "waiting_held", "waiting_inactive")
+        assert int(provisional["entered"]) == sum(int(provisional[name]) for name in endpoints), provisional
         frontier, = rows(trace_output/"first_acceptance_frontier.csv")
         first_acceptance = min(rows(trace_output/"transplants.csv"), key=lambda row: int(row["patient_acceptance_second"]))
         assert frontier["first_acceptance"] == first_acceptance["patient_acceptance_second"], frontier

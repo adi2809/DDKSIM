@@ -2524,7 +2524,14 @@ struct FirstAcceptanceFrontier {
     int higher_held_elsewhere = 0;
 };
 
+constexpr std::array provisional_rank_limits{100,499,1999};
+struct ProvisionalProgress {
+    int entered = 0, promoted = 0, withdrawn = 0, closed_unavailable = 0, closed_other = 0;
+};
+using ProvisionalProgressByRank = std::array<ProvisionalProgress,provisional_rank_limits.size()+1>;
+
 struct Allocation : AllocationCounts {
+    std::unique_ptr<ProvisionalProgressByRank> provisional_progress;
     FirstAcceptanceFrontier first_acceptance_frontier;
     std::unique_ptr<KidneyRescue> rescue;
     std::unique_ptr<RankedBatch> ranked_batch;
@@ -2624,6 +2631,7 @@ struct Output {
     std::ofstream donors, daily, transplants, focal, events, forecast_offers, focal_status, planned_registrations, focal_closures;
     std::ofstream credit_updates, dialysis_starts, profile_updates, generated_qualification;
     std::ofstream kidney_progress, first_primary, primary_outcomes, primary_program_starts, primary_program_work;
+    std::ofstream provisional_progress;
     std::ofstream liver_followup, linked_heart_entries, heart_offers;
     std::ofstream entrant_access, entrant_person_access;
     std::ofstream entrant_rank_coverage;
@@ -6199,12 +6207,50 @@ private:
         }
     }
 
-    static void stage(Allocation& a, Offer& o, Status next) {
+    static std::size_t provisional_rank_band(int rank) {
+        return std::lower_bound(provisional_rank_limits.begin(),provisional_rank_limits.end(),rank)
+            -provisional_rank_limits.begin();
+    }
+
+    void stage(Allocation& a, Offer& o, Status next, bool withdrawal=false) {
+        const bool entering=next==Status::provisional && o.status!=Status::provisional;
+        const bool leaving=next!=Status::provisional && o.status==Status::provisional;
+        if ((entering || leaving) && out.provisional_progress.is_open() && !a.restored &&
+            a.source_donor<0 && !a.rescue && !a.en_bloc && !o.dual && o.combined==CompanionOrgan::none) {
+            if (!a.provisional_progress) a.provisional_progress=std::make_unique<ProvisionalProgressByRank>();
+            auto& counts=(*a.provisional_progress)[provisional_rank_band(o.rank)];
+            if (entering) ++counts.entered;
+            else if (next==Status::primary) ++counts.promoted;
+            else if (withdrawal) ++counts.withdrawn;
+            else if (!registrations[o.listing].active) ++counts.closed_unavailable;
+            else ++counts.closed_other;
+        }
         a.pending += (next==Status::awaiting) - (o.status==Status::awaiting);
         a.provisional += (next==Status::provisional) - (o.status==Status::provisional);
-        if (next==Status::provisional && o.status!=Status::provisional)
+        if (entering)
             a.provisional_positions.push_back(static_cast<int>(&o-a.ranks.data()));
         o.status=next;
+    }
+    void save_provisional_progress(int index,Time at,bool finished) {
+        auto& run=allocations[index];
+        if (!run.provisional_progress) return;
+        std::array<std::array<int,3>,provisional_rank_limits.size()+1> awaiting{};
+        for (const auto& row:run.ranks) {
+            if (row.status!=Status::provisional || row.dual || row.combined!=CompanionOrgan::none) continue;
+            const auto status=!registrations[row.listing].active ? 2 : people[person(row.listing)].busy() ? 1 : 0;
+            ++awaiting[provisional_rank_band(row.rank)][status];
+        }
+        const int placed=num(run,Slot::placed), expired=num(run,Slot::expired), transferred=num(run,Slot::moved_to_new_match);
+        for (std::size_t band=0;band<awaiting.size();++band) {
+            const auto& counts=(*run.provisional_progress)[band];
+            if (!counts.entered) continue;
+            const int lower=band==0 ? 1 : provisional_rank_limits[band-1]+1;
+            out.provisional_progress << policy.name << ',' << index << ',' << at << ',' << run.expiry << ',' << finished << ','
+                << placed << ',' << expired << ',' << transferred << ',' << lower << ',' << counts.entered << ','
+                << counts.promoted << ',' << counts.withdrawn << ',' << counts.closed_unavailable << ',' << counts.closed_other
+                << ',' << awaiting[band][0] << ',' << awaiting[band][1] << ',' << awaiting[band][2] << '\n';
+        }
+        run.provisional_progress.reset();
     }
     void close_primary_reviews(int index) {
         auto& run=allocations[index];
@@ -6224,6 +6270,7 @@ private:
     }
     void finish(int index) {
         auto& run=allocations[index];
+        save_provisional_progress(index,now,true);
         run.finished=true;
         if (run.rescue) {
             run.rescue->replies.clear();
@@ -7009,7 +7056,7 @@ private:
         // This optional estimate describes provisional entries with earlier
         // candidates still in consideration. It is not a Policy 5.4.D offer.
         if (ahead<slots) return;
-        stage(a,backup,Status::no);
+        stage(a,backup,Status::no,true);
         ++a.withdrawn_backups;
         log(index,backup,"backup_withdrawn");
         add(now,Kind::advance,index);
@@ -8672,6 +8719,7 @@ private:
     }
     void save_donors() {
         for (int i=0;i<static_cast<int>(schedule.arrivals.size());++i) {
+            save_provisional_progress(i,schedule.horizon,false);
             const auto& a=allocations[i];
             const auto& times=schedule.arrivals[i];
             const auto& d=donor(i);
@@ -8999,6 +9047,11 @@ int main(int argc,char** argv) {
             output.open(output.primary_program_work,"primary_program_work.csv");
             output.primary_program_work << "scenario,donor,match,program,rank,ranked_batch,restored,offer_opened,"
                 << "queued,review_started,program_ended,deadline,outcome\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_provisional_progress")) {
+            output.open(output.provisional_progress,"provisional_progress.csv");
+            output.provisional_progress << "scenario,donor,observed_at,allocation_deadline,finished,placed,expired,transferred,minimum_rank,entered,"
+                << "promoted,withdrawn,closed_unavailable,closed_other,waiting_active,waiting_held,waiting_inactive\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
             auto config=read(schedule_folder,"trace_original_rank_head.tsv");
