@@ -274,6 +274,7 @@ struct Schedule {
     std::optional<std::array<RefusalDelaySamples,2>> primary_refusal_delays;
     int deep_program_rank = 0;
     std::vector<RankOddsByQuality> program_rank_odds;
+    std::optional<std::pair<int,int>> program_rank_transition;
     struct InitialRankOdds { int maximum_rank; double pre_clamp, post_clamp; };
     std::vector<InitialRankOdds> initial_rank_odds;
     std::vector<ClampOddsByQuality> primary_clamp_odds;
@@ -857,6 +858,14 @@ struct Schedule {
             }
             if (program_rank_odds.empty() || program_rank_odds.back().maximum_kdpi!=100.)
                 throw std::runtime_error("Program rank odds must cover KDPI through 100");
+        }
+        if (std::filesystem::exists(path/"program_proceed_rank_transition.tsv")) {
+            auto input=read(path,"program_proceed_rank_transition.tsv");
+            int first,last;
+            if (program_rank_odds.empty() || !(input>>first>>last) || first<1 ||
+                first>=deep_program_rank || last<=deep_program_rank || !(input>>std::ws).eof())
+                throw std::runtime_error("Program rank transition must straddle the configured deep rank");
+            program_rank_transition=std::pair{first,last};
         }
         const bool use_clamp_odds=std::filesystem::exists(path/"primary_clamp_odds.tsv");
         const bool use_clamp_odds_by_kdpi=std::filesystem::exists(path/"primary_clamp_odds_by_kdpi.tsv");
@@ -8524,10 +8533,21 @@ private:
         return (*schedule.remaining_kidney_odds)[group][cell];
     }
 
-    const std::array<double,2>& ranked_program_odds(int index,const Offer& offer) const {
+    std::array<double,2> ranked_program_odds(int index,const Offer& offer) const {
         const auto& groups=schedule.program_rank_odds;
         const auto group=std::ranges::lower_bound(groups,donor(index).kdpi,{},&RankOddsByQuality::maximum_kdpi);
-        return (group==groups.end() ? groups.back() : *group).multiplier[offer.rank>=schedule.deep_program_rank];
+        const auto& multiplier=(group==groups.end() ? groups.back() : *group).multiplier;
+        if (!schedule.program_rank_transition) return multiplier[offer.rank>=schedule.deep_program_rank];
+        const auto [first,last]=*schedule.program_rank_transition;
+        if (offer.rank<=first) return multiplier[0];
+        if (offer.rank>=last) return multiplier[1];
+        const double weight=std::log(double(offer.rank)/first)/std::log(double(last)/first);
+        std::array<double,2> odds_by_phase{};
+        for (std::size_t phase=0;phase<odds_by_phase.size();++phase) {
+            const double shallow=multiplier[0][phase], deep=multiplier[1][phase];
+            odds_by_phase[phase]=shallow==deep ? shallow : std::exp(std::lerp(std::log(shallow),std::log(deep),weight));
+        }
+        return odds_by_phase;
     }
 
     bool close_grouped_refusal(int index,int position,bool reused) {
@@ -8540,7 +8560,7 @@ private:
         // Use an upper bound across the two side states, rank phases and clamp bands.
         double adjustment=policy.primary_odds*std::max(1.,remaining_kidney_response_odds(index,offer));
         if (!schedule.program_rank_odds.empty()) {
-            const auto& by_phase=ranked_program_odds(index,offer);
+            const auto by_phase=ranked_program_odds(index,offer);
             adjustment*=std::max(by_phase[0],by_phase[1]);
         }
         if (!std::isfinite(adjustment)) return false;

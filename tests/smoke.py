@@ -881,6 +881,26 @@ def check_rank_program_odds(binary, fixture, work, policies):
     result = run(binary, schedule, policies, work/"rank_program_missing_kdpi")
     assert result.returncode == 1 and "must cover KDPI through 100" in result.stderr, result
 
+    (schedule/"ranked_batches.tsv").unlink()
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    table.write_text("2\n100\t1e-120\t1e-120\t1e12\t1e12\n")
+    transition = schedule/"program_proceed_rank_transition.tsv"
+    transition.write_text("1\t3\n")
+    output = work/"smooth_rank_program"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    award, = rows(output/"transplants.csv")
+    assert award["matched_rank"] == "3", award
+
+    for name, values in (("inverted", "3 1\n"), ("outside", "2 3\n"), ("trailing", "1 3 extra\n")):
+        transition.write_text(values)
+        result = run(binary, schedule, policies, work/f"rank_transition_{name}")
+        assert result.returncode == 1 and "must straddle the configured deep rank" in result.stderr, result
+    table.unlink()
+    transition.write_text("1 3\n")
+    result = run(binary, schedule, policies, work/"rank_transition_without_odds")
+    assert result.returncode == 1 and "must straddle the configured deep rank" in result.stderr, result
+
 
 def check_reused_program_refusal_screen(binary, fixture, work, policies):
     schedule = work/"reused_program_refusal_input"
