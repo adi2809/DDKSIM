@@ -2212,7 +2212,7 @@ struct RegistrationState {
     Time listed_at = 0;
     Time urgency_accrued = 0, urgency_since = -1;
     int return_epts = -1;
-    int modeled_return_from = -1;
+    int modeled_return_origin = -1;
     float modeled_return_age = -1;
     std::optional<ReportedCPRA> updated_cpra;
 };
@@ -2928,7 +2928,7 @@ private:
     int person(int row) const { return schedule.listings[row].person; }
     bool has_kidney_safety_net(int listing,const Candidate& c) const {
         const auto& registration=registrations[listing];
-        if (registration.modeled_return_from>=0) return false;
+        if (registration.modeled_return_origin>=0) return false;
         if (registration.transferred_safety_net) return true;
         if (!simulated_liver_priority.empty() && simulated_liver_priority[listing]>=0)
             return simulated_liver_priority[listing] ||
@@ -2938,14 +2938,14 @@ private:
 
     bool prior_living_donor(int listing,const Candidate& candidate) const {
         if (registrations[listing].replaced_profile>=0) return candidate.prior;
-        const int previous=registrations[listing].modeled_return_from;
-        return schedule.listings[previous<0 ? listing : previous].prior_living_donor.value_or(candidate.prior);
+        const int origin=registrations[listing].modeled_return_origin;
+        return schedule.listings[origin<0 ? listing : origin].prior_living_donor.value_or(candidate.prior);
     }
     const ReportedCPRA* reported_cpra(int listing) const {
         const auto& state=registrations[listing];
         if (state.updated_cpra) return &*state.updated_cpra;
-        const int previous=state.modeled_return_from;
-        const auto& reported=schedule.listings[previous<0 ? listing : previous].reported_cpra;
+        const int origin=state.modeled_return_origin;
+        const auto& reported=schedule.listings[origin<0 ? listing : origin].reported_cpra;
         return reported && state.replaced_profile<0 ? &*reported : nullptr;
     }
     double kidney_cpra(int listing,const Candidate& candidate) const {
@@ -3415,10 +3415,10 @@ private:
         if (plan.sampled_epts) {
             const auto& previous=registrations[prior];
             const auto& birth=schedule.listings[prior].score_birthdays;
-            double age=candidate(prior).age+static_cast<double>(now-previous.listed_at)/(365.2425*day);
+            double age=registration_age(prior,candidate(prior))+static_cast<double>(now-previous.listed_at)/(365.2425*day);
             if (birth) age=18+static_cast<double>(now-(*birth)[1])/(365.2425*day);
             next.modeled_return_age=static_cast<float>(age);
-            next.modeled_return_from=prior;
+            next.modeled_return_origin=previous.modeled_return_origin>=0 ? previous.modeled_return_origin : prior;
             next.replaced_profile=previous.replaced_profile;
             next.updated_cpra=previous.updated_cpra;
             next.return_epts=*plan.sampled_epts;

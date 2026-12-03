@@ -52,6 +52,26 @@ def check_long_schedule(binary, fixture, work, placements):
     assert result.returncode == 1 and "Invalid or duplicate kidney waiting-list return" in result.stderr, result
 
 
+def check_repeat_matching_record(binary, fixture, work):
+    schedule = work/"repeat_schedule"
+    copytree(fixture, schedule)
+    (schedule/"antigens.bin").write_bytes(bytes([1,0,1,1,1]))
+    (schedule/"arrivals.tsv").write_text("0\t100\t160\n0\t5400\t5460\n0\t6000\t6060\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n1\t1\n2\t1\n")
+    (schedule/"opening_cpra.tsv").write_text("1\t0.63\n")
+    listings = schedule/"listings.tsv"
+    with listings.open("a") as stream:
+        stream.write("1\t1\t1\n1\t1\t1\n")
+    (schedule/"kidney_returns.tsv").write_text("1\t5\t1\t60\t-1\t-1\t-1\t32\n5\t6\t1\t60\t-1\t-1\t-1\t32\n")
+    output = work/"repeat_transplants"
+    result = run(binary, schedule, schedule/"policies.tsv", output)
+    assert result.returncode == 0, result.stderr
+    placements = [row for row in rows(output/"transplants.csv") if row["scenario"] == "reference"]
+    assert [(row["person"], float(row["cpra"])) for row in placements] == [("1", .63)]*3, placements
+    ages = [float(row["age_at_listing"]) for row in placements]
+    assert ages[0] < ages[1] < ages[2], ages
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     fixture = Path(__file__).resolve().parents[1]/"examples/market"
@@ -76,6 +96,7 @@ def main():
             assert 0 < int(r["started_contacts"]) <= int(r["queued_contacts"]) <= int(r["contact_budget"])
 
         check_long_schedule(binary, fixture, work, placements)
+        check_repeat_matching_record(binary, fixture, work)
 
         reference_row = policies.read_text().splitlines()[0]
         bad_policies = work/"invalid_policies.tsv"
