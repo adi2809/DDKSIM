@@ -134,13 +134,13 @@ struct BackupWithdrawals {
         std::ifstream in(file);
         Time end, previous=0;
         double rate;
-        while (in >> end >> rate) {
-            if (end<=previous || rate<0 || !std::isfinite(rate))
+        while (!(in>>std::ws).eof()) {
+            if (!(in>>end>>rate) || end<=previous || rate<0 || !std::isfinite(rate))
                 throw std::runtime_error("Invalid backup withdrawal rate");
             rates.emplace_back(end,rate);
             previous=end;
         }
-        if (!in.eof() || rates.empty()) throw std::runtime_error("Missing backup withdrawal rates");
+        if (rates.empty()) throw std::runtime_error("Missing backup withdrawal rates");
     }
 
     Time delay(double uniform,double multiplier) const {

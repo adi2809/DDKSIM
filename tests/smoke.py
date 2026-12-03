@@ -305,6 +305,14 @@ def check_information_and_review_start(binary, fixture, work, policies):
     assert invalid.returncode == 1 and "Invalid donor information-ready time" in invalid.stderr, invalid
 
 
+def check_truncated_backup_rates(binary, fixture, work, policies):
+    schedule = work/"backup_rates_input"
+    copytree(fixture, schedule)
+    (schedule/"backup.tsv").write_text("3600\t0.07\n14400\n")
+    result = run(binary, schedule, policies, work/"truncated_backup_rates")
+    assert result.returncode == 1 and "Invalid backup withdrawal rate" in result.stderr, result
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -412,6 +420,7 @@ def main():
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_information_and_review_start(binary, fixture, work, ordinary_policies)
+        check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
