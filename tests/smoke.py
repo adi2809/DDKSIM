@@ -105,6 +105,38 @@ def check_arrival_typing(binary, fixture, work, placements):
     assert result.returncode == 1 and "Invalid generated donor typing" in result.stderr, result
 
 
+def check_dual_transport(binary, fixture, work, policies):
+    schedule = work/"dual_transport_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("10000\t-1\t4\n")
+    (schedule/"arrivals.tsv").write_text("0\t-60\t-20\n")
+    (schedule/"active_allocations.tsv").write_text("1\n")
+    (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
+    (schedule/"paired_kidney_acceptance.tsv").write_text("0\n")
+    (schedule/"post_acceptance_clock.tsv").write_text("".join(
+        f"{band}\t{phase}\t20\t50\n" for band in range(4) for phase in range(4) for _ in range(128)))
+    active = schedule/"active_0"
+    active.mkdir()
+    (active/"allocation.tsv").write_text("-1\t-1\t3\t0\t-1\t700\t0\t0\t0\t-1\t0\t0\n")
+    (active/"index_ranks.tsv").write_text("0\t0\t1\t1\n1\t0\t1\n")
+    (active/"index_open_kidney_locations.tsv").write_text("0\t0\t-10\n1\t1\t180\n")
+
+    ordinary, cancelled = work/"dual_transport", work/"cancel_dual_transport"
+    result = run(binary, schedule, policies, ordinary)
+    assert result.returncode == 0, result.stderr
+    placement, = rows(ordinary/"transplants.csv")
+    assert (placement["person"], placement["side"], placement["hospital_check_in_second"],
+            placement["absolute_second"]) == ("0", "both", "200", "250"), placement
+
+    (schedule/"kidney_test_releases.tsv").write_text("0\t190\t0\t3\t0\t717\n")
+    (schedule/"first_kidney_side.tsv").write_text("program\t0\nopo\t0\n")
+    result = run(binary, schedule, policies, cancelled)
+    assert result.returncode == 0, result.stderr
+    placement, = rows(cancelled/"transplants.csv")
+    assert (placement["person"], placement["side"], placement["hospital_check_in_second"]) == (
+        "1", "right", "220"), placement
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     fixture = Path(__file__).resolve().parents[1]/"examples/market"
@@ -154,6 +186,7 @@ def main():
 
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
+        check_dual_transport(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr

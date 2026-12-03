@@ -4097,6 +4097,7 @@ private:
                 a.accepted_at[side]=trip.accepted;
                 a.accepted_clocks[side]={trip.departure,trip.check_in,hold.final_check,current_profile(hold.listing),
                                          trip.final_check_passes};
+                if (hold.sides==3) a.accepted_clocks[1]=a.accepted_clocks[0];
                 add(hold.final_check,Kind::post_acceptance_check,run,hold.position);
                 add(trip.reperfusion,Kind::crossmatch_done,run,hold.position);
             } else {
@@ -4402,6 +4403,7 @@ private:
                 auto& offer=run.ranks[run.holds[held]];
                 clear_hold(index,held);
                 run.accepted_clocks[held]={};
+                if (held_pair) run.accepted_clocks[1]={};
                 stage(run,offer,Status::no);
                 log(index,offer,"acceptance_cancelled_for_recovery_damage");
                 wake_after_hold(person(offer.listing));
@@ -7674,23 +7676,38 @@ private:
     void schedule_accepted_kidney(int run,int position,int side,Time preparation) {
         auto& match=allocations[run];
         const auto& offer=match.ranks[position];
-        int listing=offer.listing;
-        int root=donor_id(run);
-        auto clamp=schedule.arrivals[root].clamp;
-        const auto& handoff=kidney_handoffs[root][side];
-        int profile=current_profile(listing);
+        const int root=donor_id(run);
+        const Time clamp=schedule.arrivals[root].clamp;
+        const int profile=current_profile(offer.listing);
         const auto& destination=data.candidates[profile];
-        bool at_same_hospital=handoff.destination_profile>=0 &&
-            data.candidates[handoff.destination_profile].center==destination.center;
-        auto origin=handoff.destination_profile>=0 ? data.candidates[handoff.destination_profile].location : donor(run).location;
-        int distance=static_cast<int>(nautical_miles(origin,destination.location));
-        const auto delay=schedule.post_acceptance_clock.sample(distance,now-clamp,offer_key(run,offer,111));
-        const Time departure=at_same_hospital ? handoff.available_at : std::max({now,clamp,handoff.available_at});
-        const Time check_in=at_same_hospital ? handoff.available_at : departure+delay.to_check_in;
-        auto& clock=match.accepted_clocks[side];
-        clock={departure,check_in,std::max(now+preparation,check_in),profile};
-        add(clock.final_check,Kind::post_acceptance_check,run,position);
-        add(std::max(clock.final_check,std::max(now,check_in)+delay.after_check_in),Kind::crossmatch_done,run,position);
+        const auto random=offer_key(run,offer,111);
+        auto plan_transport = [&](int kidney) {
+            const auto& handoff=kidney_handoffs[root][kidney];
+            const auto* origin=handoff.destination_profile>=0 ? &data.candidates[handoff.destination_profile] : nullptr;
+            const bool at_same_hospital=origin && origin->center==destination.center;
+            const int distance=static_cast<int>(nautical_miles(origin ? origin->location : donor(run).location,
+                                                               destination.location));
+            const auto delay=schedule.post_acceptance_clock.sample(distance,now-clamp,random);
+            const Time departure=at_same_hospital ? handoff.available_at : std::max({now,clamp,handoff.available_at});
+            const Time check_in=at_same_hospital ? handoff.available_at : departure+delay.to_check_in;
+            match.accepted_clocks[kidney]={departure,check_in,0,profile};
+            return delay.after_check_in;
+        };
+        Time recipient_preparation=plan_transport(side);
+        Time check_in=match.accepted_clocks[side].check_in;
+        const bool pair=paired_offer(match,offer);
+        if (pair) {
+            const auto other_preparation=plan_transport(1);
+            if (match.accepted_clocks[1].check_in>check_in) {
+                check_in=match.accepted_clocks[1].check_in;
+                recipient_preparation=other_preparation;
+            }
+        }
+        const Time final_check=std::max(now+preparation,check_in);
+        match.accepted_clocks[side].final_check=final_check;
+        if (pair) match.accepted_clocks[1].final_check=final_check;
+        add(final_check,Kind::post_acceptance_check,run,position);
+        add(std::max(final_check,std::max(now,check_in)+recipient_preparation),Kind::crossmatch_done,run,position);
     }
 
     void check_accepted_kidney(int run,int position) {
@@ -7704,6 +7721,7 @@ private:
         const auto& offer=match.ranks[position];
         auto& clock=match.accepted_clocks[side];
         clock.final_check=now;
+        if (paired_offer(match,offer) && !match.split_released_kidneys) match.accepted_clocks[1].final_check=now;
         const bool failed=clock.recorded_final_check<0 ? final_check_failed(run,offer) : !clock.recorded_final_check;
         if (!kidney_eligible(offer.listing,offer.combined) || failed) {
             release_held(run,side,HoldRelease::final_checks);
@@ -7750,6 +7768,11 @@ private:
         if (is_focal(listing)) save_focal_status();
     }
 
+    void remember_kidney_handoff(int original,int side,const AcceptedKidneyClock& clock) {
+        if (clock.active() && clock.departure<=now)
+            kidney_handoffs[original][side]={clock.check_in,clock.destination_profile};
+    }
+
     void split_accepted_pair(int index,int position) {
         auto& a=allocations[index];
         if (policy.paired_kidney_split==PairSplit::keep_together || a.split_released_kidneys ||
@@ -7759,7 +7782,7 @@ private:
         int listing=offer.listing;
         int recipient=person(listing);
         int original=donor_id(index);
-        const auto clock=a.accepted_clocks[0];
+        const auto& clock=a.accepted_clocks[0];
         int profile=clock.destination_profile>=0 ? clock.destination_profile : current_profile(listing);
         Location hospital=data.candidates[profile].location;
         int retained=-1;
@@ -7778,14 +7801,13 @@ private:
             a.holds[0]=-1;
             people[recipient].hold_side=1;
             a.accepted_at[1]=a.accepted_at[0];
-            a.accepted_clocks[1]=clock;
         }
         for (int side=0;side<2;++side) {
             if (side==retained) continue;
+            remember_kidney_handoff(original,side,a.accepted_clocks[side]);
             a.accepted_clocks[side]={};
             // Let both releases be visible before any scheduled review can start.
             a.slots[side]=now<a.expiry ? Slot::open : Slot::expired;
-            if (clock.active()) kidney_handoffs[original][side]={clock.check_in,profile};
         }
         if (now<a.expiry) {
             for (int side=0;side<2;++side) {
@@ -7831,9 +7853,10 @@ private:
         const bool staged=clock.active();
         const auto hospital=clock.destination_profile>=0 ? data.candidates[clock.destination_profile].location
                                                          : candidate(o.listing).location;
-        if (staged && clock.departure<=now) {
-            kidney_handoffs[original][side]={clock.check_in,clock.destination_profile};
-            if (pair) kidney_handoffs[original][1]=kidney_handoffs[original][side];
+        remember_kidney_handoff(original,side,clock);
+        if (pair) {
+            remember_kidney_handoff(original,1,a.accepted_clocks[1]);
+            a.accepted_clocks[1]={};
         }
         clock={};
         if (reason==HoldRelease::positive_hiv_result) {
@@ -8042,7 +8065,7 @@ private:
                         << ',' << a.accepted_at[side];
         if (schedule.post_acceptance_clock.active()) {
             out.transplants << ',';
-            if (clock.active()) out.transplants << clock.check_in;
+            if (clock.active()) out.transplants << (pair ? std::max(clock.check_in,a.accepted_clocks[1].check_in) : clock.check_in);
             out.transplants << ',';
             if (clock.active()) out.transplants << clock.final_check;
         }
