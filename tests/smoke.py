@@ -157,16 +157,66 @@ def check_priority_notice(binary, fixture, work, policies):
     fields[7] = "1"
     policy.write_text("\t".join(fields) + "\n")
 
-    (schedule/"priority_notice_window.tsv").write_text("0 100 0\n")
-    for next_notice in (-1, 30):
-        (active/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t700\t0\t0\t0\t{next_notice}\t0\t0\n")
-        output = work/f"priority_notice_{next_notice}"
-        result = run(binary, schedule, policy, output)
+    for mode in ("priority_notice_window.tsv", "priority_single_notice.tsv"):
+        window = schedule/mode
+        window.write_text("0 100 0\n")
+        for next_notice in (-1, 30):
+            (active/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t700\t0\t0\t0\t{next_notice}\t0\t0\n")
+            output = work/f"{mode}_{next_notice}"
+            result = run(binary, schedule, policy, output)
+            assert result.returncode == 0, result.stderr
+            notices = [row["time"] for row in rows(output/"focal_events.csv") if row["event"] == "electronic_notice"]
+            assert notices == [str(max(0, next_notice))], notices
+            placement, = rows(output/"transplants.csv")
+            assert (placement["person"], placement["matched_rank"]) == ("0", "1"), placement
+        window.unlink()
+
+
+def check_single_priority_notice(binary, fixture, work, policies):
+    schedule = work/"single_priority_input"
+    copytree(fixture, schedule)
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    decisions = schedule/"decisions.tsv"
+    initial = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join("\t".join([*row,"1",".0001"])+"\n" for row in initial))
+    design = list(product(range(2),range(3),range(128)))
+    for name, values in (("outreach_waves.tsv",(1,180)),("outreach_ranges.tsv",(1,1,1))):
+        (schedule/name).write_text("".join("\t".join(map(str,(*cell,*values)))+"\n" for cell in design))
+    (schedule/"trace_initial_responses").touch()
+    (schedule/"trace_final_responses").touch()
+    policy = schedule/"policies.tsv"
+    fields = policies.read_text().split()
+    fields[9:11] = ["1000", "1000"]
+    policy.write_text("\t".join(fields)+"\n")
+
+    window = schedule/"priority_single_notice.tsv"
+    for trial, configuration, expected in (
+        ("control", None, [(100, 1), (280, 2), (460, 3)]),
+        ("window_start", "15 40 40\n", [(100, 1), (175, 2), (280, 3)]),
+        ("notice_spacing", "0 40 90\n", [(100, 1), (190, 2), (280, 3)]),
+        ("outside_window", "0 30 90\n", [(100, 1), (280, 2), (460, 3)]),
+        ("repeated_spacing", "0 130 75\n", [(100, 1), (175, 2), (250, 3)]),
+    ):
+        if configuration is not None:
+            window.write_text(configuration)
+        output = work/f"single_priority_{trial}"
+        result = run(binary,schedule,policy,output)
         assert result.returncode == 0, result.stderr
-        notices = [row["time"] for row in rows(output/"focal_events.csv") if row["event"] == "electronic_notice"]
-        assert notices == [str(max(0, next_notice))], notices
-        placement, = rows(output/"transplants.csv")
-        assert (placement["person"], placement["matched_rank"]) == ("0", "1"), placement
+        initial_events = rows(output/"initial_responses.csv")
+        notices = [(int(row["second"]), int(row["rank"])) for row in initial_events if row["event"] == "notice"]
+        assert notices == expected, (trial, notices)
+        accelerated = [row for row in initial_events if row["event"] == "priority_single_notice"]
+        assert [(int(row["second"]), int(row["rank"])) for row in accelerated] == [
+            (at,rank) for at,rank in expected if rank>1 and at<280], (trial, accelerated)
+        primary = [int(row["rank"]) for row in rows(output/"final_responses.csv") if row["event"] == "primary"]
+        assert primary == [1,2,3], (trial, primary)
+        donor, = rows(output/"donors.csv")
+        assert int(donor["notice_waves"]) == len(notices) - len(accelerated), donor
+
+    (schedule/"priority_notice_window.tsv").write_text("0 30 0\n")
+    result = run(binary,schedule,policy,work/"incompatible_priority_modes")
+    assert result.returncode == 1 and "Choose one priority notice mode" in result.stderr, result
 
 
 def check_transport_clock_order(binary, fixture, work, policies):
@@ -728,6 +778,7 @@ def main():
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)
+        check_single_priority_notice(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)

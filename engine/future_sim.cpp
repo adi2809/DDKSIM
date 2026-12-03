@@ -289,7 +289,7 @@ struct Schedule {
     std::vector<std::array<OutreachRange,samples>> outreach_ranges;
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
-    struct PriorityNoticeWindow { Time start_cold, end_cold, spacing; };
+    struct PriorityNoticeWindow { Time start_cold, end_cold, spacing; bool single_candidate; };
     std::optional<PriorityNoticeWindow> priority_notice_window;
     bool outreach_sequence = false;
     bool outreach_program_intervals = false;
@@ -632,13 +632,18 @@ struct Schedule {
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra grouped outreach samples");
         }
-        if (std::filesystem::exists(path/"priority_notice_window.tsv")) {
-            auto input=read(path,"priority_notice_window.tsv");
+        const bool single_priority_notice=std::filesystem::exists(path/"priority_single_notice.tsv");
+        const bool advance_notice_waves=std::filesystem::exists(path/"priority_notice_window.tsv");
+        if (single_priority_notice && advance_notice_waves)
+            throw std::runtime_error("Choose one priority notice mode");
+        if (single_priority_notice || advance_notice_waves) {
+            auto input=read(path,single_priority_notice ? "priority_single_notice.tsv" : "priority_notice_window.tsv");
             PriorityNoticeWindow window{};
             if (!(input>>window.start_cold>>window.end_cold>>window.spacing) || !(input>>std::ws).eof() ||
                 window.start_cold<0 || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
                 window.spacing<0 || window.spacing>continuation_window)
                 throw std::runtime_error("Invalid priority notice window");
+            window.single_candidate=single_priority_notice;
             priority_notice_window=window;
         }
         outreach_sequence=std::filesystem::exists(path/"outreach_sequence.tsv");
@@ -2264,7 +2269,7 @@ enum class Kind {
     initial_deadline, primary_deadline, backup_withdrawal, team_available, primary_dispatch, primary_review_start,
     rescue_settle, ranked_batch_settle, ready, expire,
     organ_center_assistance, combined_open, combined_program_reply, combined_patient_reply, split_liver_handoff,
-    out_of_sequence_review, advance, release, day_end, kidney_inventory_snapshot
+    out_of_sequence_review, advance, priority_notice_wake, release, day_end, kidney_inventory_snapshot
 };
 struct Event {
     Time at; Kind kind;
@@ -2606,6 +2611,7 @@ struct Allocation : AllocationCounts {
     Time opened_at = 0;
     Time release_at = -1;
     Time last_notice_wave_at = -1;
+    Time last_single_notice_at = -1, priority_notice_wake = -1;
     int source_donor = -1, released_sides = 0, previous_run = -1, edition = 0;
     int typing_profile = -1;
     std::array<int,2> released_runs{-1,-1};
@@ -6399,7 +6405,7 @@ private:
         bool move_earlier=false;
         if (timing==WaveTiming::priority && !run.release_fixed && earliest<run.release_at) {
             move_earlier=!schedule.outreach_continuation.empty();
-            if (const auto& window=schedule.priority_notice_window) {
+            if (const auto& window=schedule.priority_notice_window; window && !window->single_candidate) {
                 const Time clamp=schedule.arrivals[donor_id(index)].clamp;
                 const Time spaced=std::max(earliest,run.last_notice_wave_at<0 ? earliest : run.last_notice_wave_at+window->spacing);
                 move_earlier=earliest>=clamp+window->start_cold && spaced<clamp+window->end_cold && spaced<run.release_at;
@@ -6703,6 +6709,37 @@ private:
         add(deadline,Kind::initial_deadline,index,contact);
         programs[center].queue.emplace_back(index,contact);
         review(center);
+    }
+
+    bool handle_single_priority_notice(int index,int position) {
+        const auto& window=schedule.priority_notice_window;
+        if (!window || !window->single_candidate) return false;
+        auto& run=allocations[index];
+        auto& row=run.ranks[position];
+        if (!run.waves || run.restored || run.source_donor>=0 || run.en_bloc || run.release_fixed ||
+            run.release_at<=now || row.dual || row.combined!=CompanionOrgan::none) return false;
+
+        const Time clamp=schedule.arrivals[index].clamp;
+        const Time previous=std::max(run.last_notice_wave_at,run.last_single_notice_at);
+        const Time due=std::max({now,clamp+window->start_cold,previous+window->spacing});
+        if (due>=std::min({run.release_at,run.expiry,clamp+window->end_cold})) return true;
+        if (due>now) {
+            if (run.priority_notice_wake!=due) {
+                run.priority_notice_wake=due;
+                add(due,Kind::priority_notice_wake,index);
+            }
+            return true;
+        }
+        if (bypass_offer_filter(index,row)) return true;
+
+        // This contact uses ordinary intake without moving the planned wave.
+        const int center=candidate(row.listing).center;
+        run.last_single_notice_at=now;
+        ++run.noticed;
+        record_original_offer_event(out.initial_responses,index,row,"priority_single_notice");
+        notify_rank(index,position);
+        send_notice(index,center,{position});
+        return true;
     }
 
     bool eligible_for_out_of_sequence(int index,const Offer& row) const {
@@ -7068,6 +7105,12 @@ private:
                 break;
             case Kind::ready:
             case Kind::advance: advance(i); break;
+            case Kind::priority_notice_wake:
+                if (a.priority_notice_wake==now) {
+                    a.priority_notice_wake=-1;
+                    advance(i);
+                }
+                break;
             case Kind::out_of_sequence_review:
                 a.out_of_sequence_review_pending=!try_out_of_sequence(i) && schedule.out_of_sequence->review_when_available;
                 if (a.out_of_sequence_target>=0) advance(i);
@@ -7561,8 +7604,13 @@ private:
                 continue;
             }
             if (row.status==Status::not_sent) {
-                reschedule(index,now,WaveTiming::priority);
-                return trace_queue_wait(index,"priority_notice");
+                if (!handle_single_priority_notice(index,static_cast<int>(pos)))
+                    reschedule(index,now,WaveTiming::priority);
+                if (row.status==Status::no) {
+                    if (pos==a.front) ++a.front;
+                    continue;
+                }
+                return trace_queue_wait(index,row.status==Status::awaiting ? "initial_response" : "priority_notice");
             }
             if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response");
             if (a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
