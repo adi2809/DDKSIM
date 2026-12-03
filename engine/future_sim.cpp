@@ -2522,6 +2522,8 @@ struct Output {
     std::ofstream entrant_rank_coverage;
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
+    std::ofstream original_rank_head;
+    int original_rank_head_limit = 0;
     std::ofstream notice_progress, placed_notice_order, first_acceptance_frontier;
     std::ofstream out_of_sequence_consideration;
     std::ofstream recovery_damage, rescue_donors;
@@ -5716,6 +5718,8 @@ private:
         }
         const auto& d=donor(index);
         const double ranking_kdpi=run.en_bloc ? 20 : d.kdpi;
+        const int rank_head_limit=!run.restored && run.source_donor<0 && run.original_kidney_match_at<0
+            ? out.original_rank_head_limit : 0;
         const bool trace_urgency=out.urgency_ranks.is_open() && !run.restored && run.source_donor<0 && !run.en_bloc;
         const int urgent_class=ranking_kdpi<35 ? 7 : ranking_kdpi<=85 ? 6 : 5;
         const bool dual_classes=schedule.kidney_donor_weight(donor_id(index))>=18 && d.kdpi>=35 && both_open(run);
@@ -5858,6 +5862,15 @@ private:
                 auto& entry=run.ranks.emplace_back(Offer{
                     ranked.listing,ranked.distance,++position,ranked.dual,ranked.route,ranked.opo_selects_side,
                     ranked.filter_exclusions});
+                if (position<=rank_head_limit) {
+                    const char* score=reported_cpra(ranked.listing) ? "documented" : "profile";
+                    const bool zero=data.antigen_at(flags,current_profile(ranked.listing))&2;
+                    out.original_rank_head << policy.name << ',' << index << ',' << now << ',' << position << ','
+                        << person(ranked.listing) << ',' << ranked.listing << ',' << 1+(&group-ranking.data())
+                        << ',' << ranking_kdpi << ',' << kidney_cpra(ranked.listing,candidate(ranked.listing))
+                        << ',' << score << ',' << zero << ',' << ranked.distance << ',' << ranked.dual
+                        << ',' << ranked.points << ',' << ranked.urgency_seconds << ',' << ranked.tie << '\n';
+                }
                 entry.refused_sides=refused_sides(person(entry.listing));
                 run.dual_entries+=entry.dual;
                 run.joined_later+=registrations[entry.listing].listed_at>0;
@@ -5890,7 +5903,7 @@ private:
 
     void start_notices(int index,bool schedule_expiration=true) {
         auto& run=allocations[index];
-        if ((out.rank_reach.is_open() || out.first_acceptance_frontier.is_open()) &&
+        if ((out.rank_reach.is_open() || out.first_acceptance_frontier.is_open() || out.original_rank_head_limit>0) &&
             !run.restored && open_offer_units(run)>0) {
             const int original=donor_id(index);
             auto& source=allocations[original];
@@ -8510,6 +8523,16 @@ int main(int argc,char** argv) {
             output.primary_rank_outcomes << "scenario,minimum_rank,maximum_rank,other_kidney,opened,patient_called,difficult_side";
             for (const auto* field:primary_outcome_names) output.primary_rank_outcomes << ',' << field;
             output.primary_rank_outcomes << ",pending\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_original_rank_head.tsv")) {
+            auto config=read(schedule_folder,"trace_original_rank_head.tsv");
+            if (!(config>>output.original_rank_head_limit) || output.original_rank_head_limit<=0 ||
+                !(config>>std::ws).eof())
+                throw std::runtime_error("Original rank head trace requires one positive rank limit");
+            output.open(output.original_rank_head,"original_rank_head.csv");
+            output.original_rank_head.precision(std::numeric_limits<double>::max_digits10);
+            output.original_rank_head << "scenario,donor,second,rank,person,listing,tier,ranking_kdpi,cpra,score_source,"
+                                      "zero_abdr,distance_nm,dual,points,urgency_seconds,tiebreak_seconds\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_original_notice_order")) {
             output.open(output.notice_progress,"original_notice_progress.csv");

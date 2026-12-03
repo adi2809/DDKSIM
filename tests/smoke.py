@@ -262,6 +262,29 @@ def check_primary_clamp_odds(binary, fixture, work, policies):
     assert result.returncode == 1 and "primary clamp odds" in result.stderr, result
 
 
+def check_original_rank_head(binary, fixture, work, policies):
+    schedule = work/"rank_head_input"
+    copytree(fixture, schedule)
+    (schedule/"opening_cpra.tsv").write_text("0\t0.995\n")
+    baseline = work/"rank_head_baseline"
+    result = run(binary, schedule, policies, baseline)
+    assert result.returncode == 0, result.stderr
+    trace = schedule/"trace_original_rank_head.tsv"
+    trace.write_text("1\n")
+    output = work/"rank_head"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    for name in ("donors.csv", "transplants.csv", "waitlist.csv"):
+        assert (output/name).read_bytes() == (baseline/name).read_bytes(), name
+    first, = rows(output/"original_rank_head.csv")
+    assert (first["rank"], first["tier"], first["person"], first["score_source"],
+            float(first["cpra"])) == ("1", "2", "0", "documented", .995), first
+    for name, config in (("zero", "0\n"), ("extra", "1 2\n")):
+        trace.write_text(config)
+        result = run(binary, schedule, policies, work/f"rank_head_{name}")
+        assert result.returncode == 1 and "one positive rank limit" in result.stderr, result
+
+
 def check_opening_epts(binary, fixture, work, policies):
     schedule = work/"opening_epts_input"
     copytree(fixture, schedule)
@@ -346,6 +369,7 @@ def main():
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
+        check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
         result = run(binary, fixture, ordinary_policies, standard_output)
         assert result.returncode == 0, result.stderr
