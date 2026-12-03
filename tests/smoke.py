@@ -219,6 +219,39 @@ def check_single_priority_notice(binary, fixture, work, policies):
     assert result.returncode == 1 and "Choose one priority notice mode" in result.stderr, result
 
 
+def check_original_list_closure(binary, fixture, work, policies):
+    schedule = work/"closure_input"
+    copytree(fixture, schedule)
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-1\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"range_and_release.tsv").write_text("0 0\n")
+    (schedule/"trace_initial_responses").touch()
+    (schedule/"trace_final_responses").touch()
+    design = list(product(range(2),range(3),range(128)))
+    for name, values in (("outreach_waves.tsv",(1,180)),("outreach_ranges.tsv",(1,1,1))):
+        (schedule/name).write_text("".join("\t".join(map(str,(*cell,*values)))+"\n" for cell in design))
+    decisions = schedule/"decisions.tsv"
+    inputs = [line.split()[:-2] for line in decisions.read_text().splitlines()]
+    decisions.write_text("".join("\t".join([*row,"1","1"])+"\n" for row in inputs))
+
+    control = work/"closure_control"
+    result = run(binary,schedule,policies,control)
+    assert result.returncode == 0, result.stderr
+    (schedule/"trace_original_list_closure").touch()
+    traced = work/"closure_trace"
+    result = run(binary,schedule,policies,traced)
+    assert result.returncode == 0, result.stderr
+    for name in ("donors.csv","transplants.csv","waitlist.csv","initial_responses.csv","final_responses.csv"):
+        assert (traced/name).read_bytes() == (control/name).read_bytes(), name
+    statuses = {row["state"]: row for row in rows(traced/"original_list_closure.csv")}
+    assert len(statuses) == 7 and all(row["placed_sides"] == "1" for row in statuses.values()), statuses
+    assert sum(int(row["entries"]) for row in statuses.values()) == 3, statuses
+    assert (statuses["unnotified"]["entries"],statuses["unnotified"]["deepest_rank"]) == ("2","3"), statuses
+    assert statuses["placed"]["deepest_rank"] == "1", statuses
+    replies = rows(traced/"final_responses.csv")
+    assert {row["rank"] for row in replies} == {"1"}, replies
+
+
 def check_grouped_initial_replies(binary, fixture, work, policies):
     schedule = work/"grouped_initial_input"
     copytree(fixture, schedule)
@@ -839,6 +872,7 @@ def main():
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)
         check_single_priority_notice(binary, fixture, work, ordinary_policies)
+        check_original_list_closure(binary, fixture, work, ordinary_policies)
         check_grouped_initial_replies(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)

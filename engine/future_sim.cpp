@@ -2719,6 +2719,7 @@ struct Output {
     int rank_reach_calendar_days = 0;
     std::ofstream rank_stage_times;
     std::ofstream initial_responses, initial_contacts, final_responses;
+    std::ofstream original_list_closure;
     int rank_stage_threshold = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
@@ -6362,9 +6363,30 @@ private:
             run.ranked_batch.reset();
         }
     }
+    void trace_original_list_closure(int index) {
+        if (!out.original_list_closure.is_open()) return;
+        const auto& run=allocations[index];
+        if (run.restored || run.source_donor>=0 || run.en_bloc || run.rescue) return;
+        constexpr std::array states{"unnotified","awaiting_initial","provisional","primary","held","already_closed","placed"};
+        static_assert(states.size()==static_cast<std::size_t>(Status::placed)+1);
+        struct Counts { int entries=0, deepest=0; };
+        std::array<Counts,states.size()> counts{};
+        for (const auto& offer:run.ranks) {
+            if (offer.rank<=0 || offer.dual || offer.combined!=CompanionOrgan::none) continue;
+            auto& count=counts[static_cast<std::size_t>(offer.status)];
+            ++count.entries;
+            count.deepest=std::max(count.deepest,offer.rank);
+        }
+        for (std::size_t i=0;i<states.size();++i) {
+            out.original_list_closure << policy.name << ',' << index << ',' << now << ',' << run.expiry
+                << ',' << num(run,Slot::placed) << ',' << num(run,Slot::expired) << ',' << num(run,Slot::moved_to_new_match)
+                << ',' << states[i] << ',' << counts[i].entries << ',' << counts[i].deepest << '\n';
+        }
+    }
     void finish(int index) {
         auto& run=allocations[index];
         if (!run.traced_queue_wait.empty()) trace_queue_wait(index,"closed");
+        trace_original_list_closure(index);
         save_provisional_progress(index,now,true);
         run.finished=true;
         if (run.rescue) {
@@ -9345,6 +9367,11 @@ int main(int argc,char** argv) {
             output.open(output.provisional_progress,"provisional_progress.csv");
             output.provisional_progress << "scenario,donor,observed_at,allocation_deadline,finished,placed,expired,transferred,minimum_rank,entered,"
                 << "promoted,withdrawn,grouped_refused,closed_unavailable,closed_other,waiting_active,waiting_held,waiting_inactive\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_original_list_closure")) {
+            output.open(output.original_list_closure,"original_list_closure.csv");
+            output.original_list_closure << "scenario,donor,second,deadline,placed_sides,expired_sides,transferred_sides,"
+                                            "state,entries,deepest_rank\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_ordinary_queue")) {
             output.open(output.ordinary_queue,"ordinary_queue.csv");
