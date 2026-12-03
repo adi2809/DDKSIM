@@ -1307,6 +1307,26 @@ def main():
         invalid = run(binary, remaining_input, ordinary_policies, work/"invalid_remaining_review_delay")
         assert invalid.returncode == 1 and "Remaining kidney review delay" in invalid.stderr, invalid
 
+        delay_file.unlink()
+        distribution = remaining_input/"remaining_kidney_confirmation.tsv"
+        standard = rows(trace_output/"transplants.csv")
+        wait = 30 if standard[0]["center"] == standard[1]["center"] else 45
+        for sample in ("0\t0\n", "30\t45\n"):
+            distribution.write_text(sample*32)
+            target = work/f"remaining_confirmation_{sample.split()[0]}"
+            result = run(binary, remaining_input, ordinary_policies, target)
+            assert result.returncode == 0, result.stderr
+            assert rows(target/"initial_responses.csv") == responses
+            if sample.startswith("0"):
+                assert rows(target/"transplants.csv") == standard
+            else:
+                primary, = [row for row in rows(target/"final_responses.csv")
+                            if row["rank"] == "2" and row["event"] == "primary"]
+                assert int(primary["second"]) == int(first_acceptance["patient_acceptance_second"]) + wait, primary
+        distribution.write_text("0\t0\n"*31)
+        result = run(binary, remaining_input, ordinary_policies, work/"truncated_confirmation_clock")
+        assert result.returncode == 1 and "Remaining kidney confirmation requires 32" in result.stderr, result
+
         interest_fixture = work/"interest_by_notice_phase_input"
         copytree(trace_fixture, interest_fixture)
         decisions = interest_fixture/"decisions.tsv"
