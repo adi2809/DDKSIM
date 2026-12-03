@@ -6668,7 +6668,9 @@ private:
         }
         int open=open_offer_units(run);
         bool priority_needs_notice=false;
-        if (!schedule.outreach_ranges.empty() && primary_capacity(index)) {
+        // A provisional backup cannot take the place of the next eligible
+        // rank while that rank is still waiting for its first notice.
+        if (limits_provisional_interest() && primary_capacity(index)) {
             for (auto pos=run.front;pos<run.ranks.size();++pos) {
                 const auto& row=run.ranks[pos];
                 if (!can_reach_primary(row.status) || !available(row.listing) || !can_notify_pair(run,row) ||

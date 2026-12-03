@@ -137,6 +137,36 @@ def check_dual_transport(binary, fixture, work, policies):
         "1", "right", "220"), placement
 
 
+def check_priority_notice(binary, fixture, work, policies):
+    schedule = work/"priority_notice_input"
+    copytree(fixture, schedule)
+    (schedule/"run.tsv").write_text("10000\t0\t4\n")
+    donors = schedule/"donors.tsv"
+    profile = donors.read_text().split()
+    profile[1] = "1"
+    donors.write_text("\t".join(profile) + "\n")
+    (schedule/"arrivals.tsv").write_text("0\t-60\t-20\n")
+    (schedule/"active_allocations.tsv").write_text("1\n")
+    (schedule/"snapshot_activity.tsv").write_text("0\t1\n1\t1\n3\t1\n")
+    active = schedule/"active_0"
+    active.mkdir()
+    (active/"index_ranks.tsv").write_text("0\t0\t0\n1\t0\t1\n")
+    policy = schedule/"policies.tsv"
+    fields = policies.read_text().split()
+    fields[7] = "1"
+    policy.write_text("\t".join(fields) + "\n")
+
+    for next_notice in (-1, 30):
+        (active/"allocation.tsv").write_text(f"-1\t-1\t1\t0\t-1\t700\t0\t0\t0\t{next_notice}\t0\t0\n")
+        output = work/f"priority_notice_{next_notice}"
+        result = run(binary, schedule, policy, output)
+        assert result.returncode == 0, result.stderr
+        notices = [row["time"] for row in rows(output/"focal_events.csv") if row["event"] == "electronic_notice"]
+        assert notices == [str(max(0, next_notice))], notices
+        placement, = rows(output/"transplants.csv")
+        assert (placement["person"], placement["matched_rank"]) == ("0", "1"), placement
+
+
 def check_transport_clock_order(binary, fixture, work, policies):
     schedule = work/"transport_clock_input"
     copytree(fixture, schedule)
@@ -533,6 +563,7 @@ def main():
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
+        check_priority_notice(binary, fixture, work, ordinary_policies)
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
