@@ -285,6 +285,26 @@ def check_primary_clamp_odds(binary, fixture, work, policies):
     assert result.returncode == 1 and "primary clamp odds" in result.stderr, result
 
 
+def check_information_and_review_start(binary, fixture, work, policies):
+    schedule = work/"information_ready_input"
+    copytree(fixture, schedule)
+    readiness = schedule/"arrival_information_ready.tsv"
+    readiness.write_text("0\t150\n")
+    (schedule/"primary_review_start_delay.tsv").write_text("28\n")
+    (schedule/"trace_primary_program_starts").touch()
+    output = work/"information_ready"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    donor, = rows(output/"donors.csv")
+    assert donor["info_ready"] == donor["first_primary_at"] == "150", donor
+    first, *_ = rows(output/"primary_program_starts.csv")
+    assert (first["offer_opened"], first["review_started"]) == ("150", "178"), first
+
+    readiness.write_text("0\t99\n")
+    invalid = run(binary, schedule, policies, work/"invalid_information_ready")
+    assert invalid.returncode == 1 and "Invalid donor information-ready time" in invalid.stderr, invalid
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -391,6 +411,7 @@ def main():
         check_completed_final_check(binary, fixture, work, ordinary_policies)
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
+        check_information_and_review_start(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
