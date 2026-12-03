@@ -182,7 +182,7 @@ def check_primary_program_teams(binary, fixture, work, policies):
     (schedule/"clinical_responses.tsv").write_text("0\t-1\t-1\t-1\t12\t1\t1\n1\t-1\t-1\t-1\t8\t1\t1\n")
     candidates = schedule/"candidates.tsv"
     lines = [line.split("\t") for line in candidates.read_text().splitlines()]
-    lines[1][1] = lines[0][1]
+    lines[1][1] = lines[3][1] = lines[0][1]
     candidates.write_text("".join("\t".join(line)+"\n" for line in lines))
 
     active = [schedule/"active_0", schedule/"active_1"]
@@ -209,6 +209,27 @@ def check_primary_program_teams(binary, fixture, work, policies):
             other, = [row for row in rows(output/"donors.csv") if row["donor"]=="1"]
             assert other["primary_timeouts"] == "1", other
 
+
+    (schedule/"arrivals.tsv").write_text("0\t-60\t120\n0\t-50\t18\n0\t-70\t15\n")
+    (schedule/"active_allocations.tsv").write_text("3\n")
+    older = schedule/"active_2"
+    older.mkdir()
+    (older/"allocation.tsv").write_text("3\t0\t1\t0\t700\t700\t0\t1\t0\t-1\t3\t10\n")
+    (older/"index_ranks.tsv").write_text("3\t0\t1\n")
+    for name, deadline, expected in (("queued_at_opening", 700, ["36"]), ("opening_deadline", 20, [])):
+        (active[1]/"allocation.tsv").write_text(f"1\t0\t1\t0\t{deadline}\t700\t0\t1\t0\t-1\t3\t5\n")
+        output = work/f"primary_teams_{name}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        calls = [row["time"] for row in rows(output/"focal_events.csv")
+                 if row["donor"] == "1" and row["event"] == "patient_called"]
+        assert calls == expected, calls
+        if not expected:
+            younger, = [row for row in rows(output/"donors.csv") if row["donor"] == "1"]
+            assert younger["primary_timeouts"] == "1", younger
+    (schedule/"primary_program_teams.tsv").unlink()
+    result = run(binary, schedule, policies, work/"opening_queue_without_capacity")
+    assert result.returncode == 1 and "requires primary program teams" in result.stderr, result
 
 def check_primary_clamp_odds(binary, fixture, work, policies):
     schedule = work/"primary_clamp_input"

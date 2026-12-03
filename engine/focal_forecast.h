@@ -75,7 +75,7 @@ struct IndexKidneyLocation { int profile{-1}; Time available{}; };
 
 inline int offer_side_mask(int side) { return side==2 ? 3 : 1<<side; }
 
-enum class PrimaryPhase { none, program_review, patient_reply };
+enum class PrimaryPhase { none, program_review, patient_reply, queued_program_review };
 
 struct IndexPrimary {
     int listing, side;
@@ -125,9 +125,12 @@ struct RestoredAllocation {
         if (open_sides<0 || open_sides>3 || placed_sides<0 || placed_sides>3 || expired_sides<0 || expired_sides>3 ||
             (open_sides&placed_sides) || ((open_sides|placed_sides)&expired_sides) || allocation_end<=0 ||
             ready<0 || next_notification < -1 || (next_notification>=0 && next_notification>=allocation_end) ||
-            primary_tried<0 || primary_tried>3 || phase<0 || phase>2 || primary_elapsed<0 ||
+            primary_tried<0 || primary_tried>3 || phase<0 ||
+            phase>static_cast<int>(PrimaryPhase::queued_program_review) || primary_elapsed<0 ||
             (has_primary && (side<0 || side>2 || (open_sides&offer_side_mask(side))!=offer_side_mask(side) || ready!=0 ||
                              decision_deadline<0 || decision_deadline>allocation_end)) ||
+            (phase==static_cast<int>(PrimaryPhase::queued_program_review) &&
+                (decision_deadline>hour || primary_elapsed>hour-decision_deadline)) ||
             (!has_primary && (current || focal_listing!=-1 || side!=-1 || decision_deadline!=-1 || phase!=0 || primary_elapsed!=0)) ||
             (!current && has_primary && (phase==0 || (primary_tried&offer_side_mask(side))!=offer_side_mask(side))))
             throw std::runtime_error("Invalid starting allocation state");
@@ -150,7 +153,8 @@ struct RestoredAllocation {
                 !has_primary || side==2 || other.listing<0 || other.listing==focal_listing ||
                 other.side<0 || other.side>1 || other.side==side || !(open_sides&(1<<other.side)) ||
                 !(primary_tried&(1<<other.side)) || other.deadline<0 ||
-                other.deadline>std::min<Time>(hour,allocation_end) || other.phase<1 || other.phase>2 ||
+                other.deadline>std::min<Time>(hour,allocation_end) || other.phase<1 ||
+                other.phase>static_cast<int>(PrimaryPhase::queued_program_review) ||
                 other.elapsed<0 || other.elapsed>hour-other.deadline)
                 throw std::runtime_error("Invalid second primary in starting allocation");
             require_end(pending,"second starting primary");

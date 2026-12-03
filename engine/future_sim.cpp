@@ -1126,6 +1126,15 @@ struct Schedule {
                     if (!match) continue;
                     if (match->match_started && *match->match_started<arrivals[run].arrival)
                         throw std::runtime_error("A starting match predates its donor arrival");
+                    const int queued=static_cast<int>(PrimaryPhase::queued_program_review);
+                    if (match->phase==queued || (match->other_primary && match->other_primary->phase==queued)) {
+                        if (!primary_program_teams)
+                            throw std::runtime_error("A queued starting primary requires primary program teams");
+                        const Time opened=match->match_started.value_or(arrivals[run].arrival);
+                        if ((match->phase==queued && opened>-match->primary_elapsed) ||
+                            (match->other_primary && match->other_primary->phase==queued && opened>-match->other_primary->elapsed))
+                            throw std::runtime_error("A queued starting primary predates its match");
+                    }
                     for (const auto& ranked:match->ranks) {
                         if (static_cast<std::size_t>(ranked.listing)>=listings.size() || listings[ranked.listing].listed>0)
                             throw std::runtime_error("A starting allocation references a listing outside the starting snapshot");
@@ -3932,16 +3941,18 @@ private:
     }
 
     struct QueuedNotice { int run, position, order; };
+    struct QueuedPrimary { int run, position; Time age; };
 
     void restore_market() {
         std::map<int,std::vector<QueuedNotice>> queues;
+        std::vector<QueuedPrimary> queued_primaries;
         for (auto [center,remaining]:schedule.occupied_teams) {
             ++programs[center].teams;
             add(remaining,Kind::team_available,center);
         }
         for (int run=0;run<schedule.restored_count();++run) {
             const auto& start=schedule.restored(run);
-            restore_allocation(run,start,queues);
+            restore_allocation(run,start,queues,queued_primaries);
             if (!start.other_match) continue;
             int side=start.other_match->local_sides()==1 ? 0 : 1;
             int other=static_cast<int>(allocations.size());
@@ -3951,7 +3962,7 @@ private:
             match.edition=1;
             allocations[run].slots[side]=Slot::moved_to_new_match;
             allocations[run].released_runs[side]=other;
-            restore_allocation(other,*start.other_match,queues);
+            restore_allocation(other,*start.other_match,queues,queued_primaries);
         }
 
         if (schedule.forecast.has_offer()) {
@@ -3993,6 +4004,16 @@ private:
             patient_reply(0,position,true);
         }
 
+        // Seed every opening queue after restoring the already occupied teams.
+        // Stable order settles equal opening times across restored matches.
+        std::stable_sort(queued_primaries.begin(),queued_primaries.end(),
+            [](const auto& a,const auto& b){ return a.age>b.age; });
+        for (const auto& job:queued_primaries) {
+            const int center=candidate(allocations[job.run].ranks[job.position].listing).center;
+            auto& queue=primary_programs[center].queue;
+            if (queue.empty()) add(now,Kind::primary_dispatch,center);
+            queue.push_back({job.run,job.position});
+        }
         for (auto& [center,notices]:queues) {
             bool crosses_runs=notices.front().run!=notices.back().run;
             bool explicit_order=std::any_of(notices.begin(),notices.end(),[](const auto& notice){ return notice.order>=0; });
@@ -4009,7 +4030,8 @@ private:
             reschedule(0,now+policy.cadence);
     }
 
-    void restore_allocation(int run,const RestoredAllocation& supplied,std::map<int,std::vector<QueuedNotice>>& queues) {
+    void restore_allocation(int run,const RestoredAllocation& supplied,std::map<int,std::vector<QueuedNotice>>& queues,
+                            std::vector<QueuedPrimary>& queued_primaries) {
         auto& a=allocations[run];
         a.restored=true;
         int original=donor_id(run);
@@ -4135,10 +4157,10 @@ private:
         add(a.expiry,Kind::expire,run);
         if (supplied.next_notification>=0) reschedule(run,supplied.next_notification,WaveTiming::restored);
         if (!schedule.is_index(run) && supplied.side>=0)
-            resume_primary(run,supplied.primary_slot(),supplied.phase,supplied.primary_elapsed);
+            resume_primary(run,supplied.primary_slot(),supplied.phase,supplied.primary_elapsed,queued_primaries);
         if (supplied.other_primary) {
             const auto& other=*supplied.other_primary;
-            resume_primary(run,other.side,other.phase,other.elapsed);
+            resume_primary(run,other.side,other.phase,other.elapsed,queued_primaries);
         }
         if (!schedule.is_index(run)) add(a.ready,Kind::ready,run);
         for (const auto& pending:supplied.contacts) {
@@ -4170,9 +4192,14 @@ private:
         }
     }
 
-    void resume_primary(int run,int side,int phase,Time elapsed) {
+    void resume_primary(int run,int side,int phase,Time elapsed,std::vector<QueuedPrimary>& queued_primaries) {
         auto& a=allocations[run];
         auto& primary=a.primary[side];
+        if (static_cast<PrimaryPhase>(phase)==PrimaryPhase::queued_program_review) {
+            queued_primaries.push_back({run,primary.position,elapsed});
+            add(primary.deadline,Kind::primary_deadline,run,primary.position);
+            return;
+        }
         bool patient=static_cast<PrimaryPhase>(phase)==PrimaryPhase::patient_reply;
         primary.patient_reached=patient;
         if (patient) ++a.patients;
