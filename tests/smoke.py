@@ -604,6 +604,39 @@ def check_quality_specific_clamp_odds(binary, fixture, work, policies):
     assert invalid.returncode == 1 and "through 100" in invalid.stderr, invalid
 
 
+def check_arrival_donor_demographics(binary, fixture, work, policies):
+    schedule = work/"donor_demographics_input"
+    copytree(fixture, schedule)
+    candidates = schedule/"candidates.tsv"
+    entries = [line.split() for line in candidates.read_text().splitlines()]
+    for row in entries:
+        row[24] = row[26] = "600"  # Maximum donor age, local and imported.
+        row[31] = "25"  # Maximum donor BMI.
+    candidates.write_text("".join("\t".join(row) + "\n" for row in entries))
+
+    baseline = work/"donor_demographics_control"
+    result = run(binary, schedule, policies, baseline)
+    assert result.returncode == 0, result.stderr
+    original, = rows(baseline/"donors.csv")
+    assert int(original["ranked"]) > 0 and int(original["transplanted"]) > 0, original
+
+    input_path = schedule/"arrival_donor_demographics.tsv"
+    for label, values in (("age", "660 -1"), ("bmi", "-1 30"), ("exact_cutoff", "600 25")):
+        input_path.write_text(f"0 {values}\n")
+        output = work/f"donor_demographics_{label}"
+        result = run(binary, schedule, policies, output)
+        assert result.returncode == 0, result.stderr
+        observed, = rows(output/"donors.csv")
+        if label == "exact_cutoff":
+            assert (observed["ranked"], observed["transplanted"]) == (original["ranked"], original["transplanted"]), observed
+        else:
+            assert (observed["ranked"], observed["transplanted"]) == ("0", "0"), observed
+    for label, values in (("duplicate", "0 -1 22\n0 450 -1\n"), ("invalid", "0 450 0\n")):
+        input_path.write_text(values)
+        result = run(binary, schedule, policies, work/f"donor_demographics_{label}")
+        assert result.returncode == 1 and "Invalid arrival donor age or BMI" in result.stderr, result
+
+
 def check_truncated_backup_rates(binary, fixture, work, policies):
     schedule = work/"backup_rates_input"
     copytree(fixture, schedule)
@@ -957,6 +990,7 @@ def main():
 
         ordinary_policies = work/"ordinary_policies.tsv"
         ordinary_policies.write_text(policies.read_text().splitlines()[0].rsplit("\t", 1)[0] + "\t0\n")
+        check_arrival_donor_demographics(binary, fixture, work, ordinary_policies)
         check_dual_transport(binary, fixture, work, ordinary_policies)
         check_transport_clock_order(binary, fixture, work, ordinary_policies)
         check_priority_notice(binary, fixture, work, ordinary_policies)

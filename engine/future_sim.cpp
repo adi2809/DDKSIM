@@ -1648,6 +1648,20 @@ struct Schedule {
         }
         donor_profiles.reserve(arrivals.size());
         for (const auto& arrival:arrivals) donor_profiles.push_back(data.donors[arrival.profile]);
+        if (std::filesystem::exists(path/"arrival_donor_demographics.tsv")) {
+            auto file=read(path,"arrival_donor_demographics.tsv");
+            int run,previous=restored_count()-1;
+            double months,bmi;
+            while (file>>std::ws && !file.eof()) {
+                if (!(file>>run>>months>>bmi) || run<=previous || static_cast<std::size_t>(run)>=arrivals.size() ||
+                    !(months==-1 || (months>=0 && months<=120*12)) || !(bmi==-1 || (bmi>0 && bmi<=100)))
+                    throw std::runtime_error("Invalid arrival donor age or BMI");
+                auto& profile=donor_profiles[run];
+                if (months>=0) profile.age_months=months;
+                if (bmi>0) profile.bmi=bmi;
+                previous=run;
+            }
+        }
         if (std::filesystem::exists(path/"arrival_supply.tsv")) {
             auto file=read(path,"arrival_supply.tsv");
             int run,sides;
