@@ -2245,6 +2245,9 @@ enum class Status { not_sent, awaiting, provisional, primary, hold, no, placed }
 enum class Slot { absent, open, held, placed, expired, moved_to_new_match };
 enum class KidneyProgress { before_primary, primary, actionable, accepted };
 enum class RankReach : std::size_t { noticed, interested, primary, patient, accepted, transplanted, count };
+constexpr std::array rank_stage_names{"noticed","provisional_yes","primary","patient_called","accepted","transplanted"};
+static_assert(rank_stage_names.size()==static_cast<std::size_t>(RankReach::count));
+constexpr int cohort_eligible_before_tiers=-2, cohort_ranked=-1;
 enum class EntrantProgress : unsigned { registered, initially_active, ranked, top_100, noticed, primary, patient_called,
                                         accepted, transplanted, count };
 constexpr unsigned entrant_progress_bit(EntrantProgress stage) { return 1u<<static_cast<unsigned>(stage); }
@@ -2586,6 +2589,7 @@ struct Allocation : AllocationCounts {
     bool out_of_sequence_review_pending = false;
     std::array<int,static_cast<std::size_t>(RankReach::count)> highest_stage_rank{};
     std::array<int,static_cast<std::size_t>(RankReach::count)> highest_window_stage_rank{};
+    std::array<bool,static_cast<std::size_t>(RankReach::count)> rank_stage_time_reported{};
     Time original_kidney_match_at = -1;
     int kidney_match_starts = 0;
     std::array<int,2> notice_count{}, deepest_notice{};
@@ -2665,6 +2669,8 @@ struct Output {
     std::ofstream entrant_rank_coverage;
     std::ofstream rank_reach, out_of_sequence, primary_rank_outcomes, range_refusal_reach, kidney_side_decisions, cpra_updates;
     int rank_reach_calendar_days = 0;
+    std::ofstream rank_stage_times;
+    int rank_stage_threshold = 0;
     std::ofstream original_rank_head;
     int original_rank_head_limit = 0;
     std::ofstream kidney_inventory;
@@ -6067,7 +6073,8 @@ private:
 
     void start_notices(int index,bool schedule_expiration=true) {
         auto& run=allocations[index];
-        if ((out.rank_reach.is_open() || out.first_acceptance_frontier.is_open() || out.original_rank_head_limit>0) &&
+        if ((out.rank_reach.is_open() || out.first_acceptance_frontier.is_open() || out.original_rank_head_limit>0 ||
+            out.rank_stage_threshold>0) &&
             !run.restored && open_offer_units(run)>0) {
             const int original=donor_id(index);
             auto& source=allocations[original];
@@ -6161,22 +6168,26 @@ private:
     }
 
     void record_rank_reach(int index,const Offer& offer,RankReach stage) {
-        if (offer.out_of_sequence && out.out_of_sequence.is_open()) {
-            constexpr std::array names{"noticed","provisional_yes","primary","patient_called","accepted","transplanted"};
-            log_out_of_sequence(index,offer,names[static_cast<std::size_t>(stage)]);
-        }
-        if ((!out.rank_reach.is_open() && !out.notice_progress.is_open() && !out.first_acceptance_frontier.is_open()) ||
+        const auto stage_index=static_cast<std::size_t>(stage);
+        if (offer.out_of_sequence && out.out_of_sequence.is_open())
+            log_out_of_sequence(index,offer,rank_stage_names[stage_index]);
+        if ((!out.rank_reach.is_open() && !out.notice_progress.is_open() && !out.first_acceptance_frontier.is_open() &&
+             out.rank_stage_threshold==0) ||
             offer.combined!=CompanionOrgan::none)
             return;
         auto& allocation=allocations[index];
         if (allocation.restored || allocation.source_donor>=0) return;
+        if (out.rank_stage_threshold>0 && offer.rank>=out.rank_stage_threshold && !allocation.rank_stage_time_reported[stage_index]) {
+            allocation.rank_stage_time_reported[stage_index]=true;
+            out.rank_stage_times << policy.name << ',' << index << ',' << out.rank_stage_threshold << ',' << offer.rank
+                                 << ',' << rank_stage_names[stage_index] << ',' << now << '\n';
+        }
         if (out.first_acceptance_frontier.is_open() && allocation.first_acceptance_at<0 && !allocation.en_bloc &&
             !allocation.rescue && !offer.dual && stage<=RankReach::patient) {
             auto& rank=allocation.first_acceptance_frontier.deepest_rank[static_cast<std::size_t>(stage)];
             rank=std::max(rank,offer.rank);
         }
         if (out.rank_reach.is_open()) {
-            const auto stage_index=static_cast<std::size_t>(stage);
             auto& rank=allocation.highest_stage_rank[stage_index];
             rank=std::max(rank,offer.rank);
             const Time opened=allocation.original_kidney_match_at;
@@ -9126,6 +9137,13 @@ int main(int argc,char** argv) {
             output.notice_progress << "scenario,donor,first_acceptance,notices_before,notices_after,deepest_notice_before,"
                                       "deepest_notice_after,deepest_primary_after,deepest_patient_call_after\n";
             output.placed_notice_order << "scenario,donor,rank,accepted_at,first_notice_order\n";
+        }
+        if (std::filesystem::exists(schedule_folder/"trace_rank_stage_time.tsv")) {
+            auto config=read(schedule_folder,"trace_rank_stage_time.tsv");
+            if (!(config>>output.rank_stage_threshold) || output.rank_stage_threshold<1 || !(config>>std::ws).eof())
+                throw std::runtime_error("Rank stage time trace requires one positive rank threshold");
+            output.open(output.rank_stage_times,"rank_stage_times.csv");
+            output.rank_stage_times << "scenario,donor,threshold,rank,stage,second\n";
         }
         if (std::filesystem::exists(schedule_folder/"trace_first_acceptance_frontier")) {
             output.open(output.first_acceptance_frontier,"first_acceptance_frontier.csv");

@@ -606,6 +606,7 @@ def main():
         copytree(fixture, trace_fixture)
         (trace_fixture/"trace_first_acceptance_frontier").touch()
         (trace_fixture/"trace_provisional_progress").touch()
+        (trace_fixture/"trace_rank_stage_time.tsv").write_text("2\n")
         trace_output = work/"frontier_output"
         result = run(binary, trace_fixture, ordinary_policies, trace_output)
         assert result.returncode == 0, result.stderr
@@ -616,6 +617,13 @@ def main():
         endpoints = ("promoted", "withdrawn", "grouped_refused", "closed_unavailable", "closed_other",
                      "waiting_active", "waiting_held", "waiting_inactive")
         assert int(provisional["entered"]) == sum(int(provisional[name]) for name in endpoints), provisional
+        stage_times = rows(trace_output/"rank_stage_times.csv")
+        assert [row["stage"] for row in stage_times] == [
+            "noticed", "provisional_yes", "primary", "patient_called", "accepted", "transplanted",
+        ], stage_times
+        assert all(row["donor"] == "0" and row["threshold"] == row["rank"] == "2" for row in stage_times), stage_times
+        seconds = [int(row["second"]) for row in stage_times]
+        assert seconds == sorted(seconds), stage_times
         frontier, = rows(trace_output/"first_acceptance_frontier.csv")
         first_acceptance = min(rows(trace_output/"transplants.csv"), key=lambda row: int(row["patient_acceptance_second"]))
         assert frontier["first_acceptance"] == first_acceptance["patient_acceptance_second"], frontier
