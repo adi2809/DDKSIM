@@ -72,6 +72,39 @@ def check_repeat_matching_record(binary, fixture, work):
     assert ages[0] < ages[1] < ages[2], ages
 
 
+def check_arrival_typing(binary, fixture, work, placements):
+    schedule = work/"typing_schedule"
+    copytree(fixture, schedule)
+    excluded = next(row for row in placements if row["scenario"] == "reference")
+    listing = (schedule/"listings.tsv").read_text().splitlines()[int(excluded["listing"])]
+    profile = int(listing.split()[1])
+    antigens = schedule/"antigens.bin"
+    original = antigens.read_bytes()
+    override = bytearray(original)
+    override[profile] |= 1
+    antigens.write_bytes(original + override)
+    donor_table = schedule/"donors.tsv"
+    donor = donor_table.read_text().split()
+    alternative = donor.copy()
+    alternative[3] = "15"
+    original_donor = "\t".join(donor) + "\n"
+    donor_table.write_text(original_donor + "\t".join(alternative) + "\n")
+    typing = schedule/"arrival_donor_typing.tsv"
+    typing.write_text("0\t1\n")
+    output = work/"typed_donor"
+    result = run(binary, schedule, schedule/"policies.tsv", output)
+    assert result.returncode == 0, result.stderr
+    actual = [row for row in rows(output/"transplants.csv") if row["scenario"] == "reference"]
+    assert actual and all(row["person"] != excluded["person"] for row in actual), actual
+    assert all(row["recovered"] == "2" for row in rows(output/"donors.csv"))
+    assert {row["kdpi"] for row in actual} == {excluded["kdpi"]}, actual
+
+    alternative[2] = "4"
+    donor_table.write_text(original_donor + "\t".join(alternative) + "\n")
+    result = run(binary, schedule, schedule/"policies.tsv", work/"typing_wrong_blood_type")
+    assert result.returncode == 1 and "Invalid generated donor typing" in result.stderr, result
+
+
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     fixture = Path(__file__).resolve().parents[1]/"examples/market"
@@ -97,6 +130,7 @@ def main():
 
         check_long_schedule(binary, fixture, work, placements)
         check_repeat_matching_record(binary, fixture, work)
+        check_arrival_typing(binary, fixture, work, placements)
 
         reference_row = policies.read_text().splitlines()[0]
         bad_policies = work/"invalid_policies.tsv"

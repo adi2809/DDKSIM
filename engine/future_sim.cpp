@@ -77,6 +77,7 @@ struct Arrival {
     Time arrival, clamp;
     int sides = 0, companion_recovery = -1, lung_sides = -1;
     std::optional<double> kidney_weight_kg;
+    int typing_profile = -1;
 };
 constexpr Time hepatitis_reply_window=3600;
 struct HepatitisReply { Time delay; bool accept; };
@@ -1434,6 +1435,17 @@ struct Schedule {
                 donor_profiles[run].kdpi=score;
             }
             if (!file.eof()) throw std::runtime_error("Malformed generated donor KDPI");
+        }
+        if (std::filesystem::exists(path/"arrival_donor_typing.tsv")) {
+            auto file=read(path,"arrival_donor_typing.tsv");
+            int donor, profile;
+            while (file>>std::ws && !file.eof()) {
+                if (!(file>>donor>>profile) || donor<restored_count() || static_cast<std::size_t>(donor)>=arrivals.size() ||
+                    profile<0 || static_cast<std::size_t>(profile)>=data.donors.size() ||
+                    arrivals[donor].typing_profile>=0 || data.donors[profile].abo!=donor_profiles[donor].abo)
+                    throw std::runtime_error("Invalid generated donor typing");
+                arrivals[donor].typing_profile=profile;
+            }
         }
         recorded_kidney_weights=std::filesystem::exists(path/"arrival_kidney_weights.tsv");
         if (recorded_kidney_weights) {
@@ -2916,8 +2928,9 @@ private:
     }
     const std::uint8_t* antigen_flags(int run) const {
         const int supplied=allocations[run].typing_profile;
-        const int profile=supplied>=0 ? supplied : schedule.arrivals[donor_id(run)].profile;
-        return data.antigen_row(profile);
+        if (supplied>=0) return data.antigen_row(supplied);
+        const auto& arrival=schedule.arrivals[donor_id(run)];
+        return data.antigen_row(arrival.typing_profile>=0 ? arrival.typing_profile : arrival.profile);
     }
     int sides(int run) const {
         const int released=allocations[run].released_sides;
