@@ -392,6 +392,35 @@ def check_early_opening(binary, fixture, work, policies):
     assert prefix(baseline) == prefix(output)
 
 
+def check_ranked_batch(binary, fixture, work, policies):
+    schedule = work/"ranked_batch_input"
+    copytree(fixture,schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"clinical_responses.tsv").write_text(
+        "0\t-1\t-1\t-1\t2\t1\t1\n0\t0\t-1\t-1\t25\t1\t1\n1\t-1\t-1\t-1\t1\t1\t1\n")
+    baseline = work/"ranked_batch_baseline"
+    result = run(binary,schedule,policies,baseline)
+    assert result.returncode == 0, result.stderr
+    settings = schedule/"ranked_batches.tsv"
+    settings.write_text("reference\t51\t75\t1\t3\t40\n")
+    excluded = work/"ranked_batch_excluded"
+    result = run(binary,schedule,policies,excluded)
+    assert result.returncode == 0, result.stderr
+    assert rows(excluded/"ranked_batches.csv") == []
+    for file in ("donors.csv","transplants.csv","focal_events.csv"):
+        assert (excluded/file).read_bytes() == (baseline/file).read_bytes(), file
+
+    settings.write_text("reference\t36\t75\t1\t3\t40\n")
+    output = work/"ranked_batch"
+    result = run(binary,schedule,policies,output)
+    assert result.returncode == 0, result.stderr
+    opened, settled = rows(output/"ranked_batches.csv")
+    assert opened["threshold_rank"] == "0" and opened["candidates"] == "2", opened
+    assert settled["consented"] == "2" and settled["assigned"] == "1", settled
+    award, = rows(output/"transplants.csv")
+    assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["deadline"], award
+
+
 def check_original_rank_head(binary, fixture, work, policies):
     schedule = work/"rank_head_input"
     copytree(fixture, schedule)
@@ -503,6 +532,7 @@ def main():
         check_quality_specific_clamp_odds(binary, fixture, work, ordinary_policies)
         check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
         check_early_opening(binary, fixture, work, ordinary_policies)
+        check_ranked_batch(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)
         standard_output = work/"ordinary_output"
