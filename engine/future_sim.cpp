@@ -3543,13 +3543,14 @@ private:
         return (cpra>.90 ? filter_high_cpra : 0) | (zero ? filter_zero_abdr : 0) |
             (urgent ? filter_urgent : 0) | (minor ? filter_minor : 0);
     }
-    const char* offer_filter_bypass_reason(int run,const Offer& offer) const {
+    const char* offer_filter_bypass_reason(int run,const Offer& offer,bool evaluate_documented=true) const {
         if (schedule.offer_filter_rates.empty() && schedule.documented_offer_filters.empty()) return nullptr;
         const auto& d=donor(run);
         if (d.marks[4]) return nullptr;
         const auto& c=candidate(offer.listing);
         const bool documented=!schedule.documented_offer_filters.empty() && schedule.documented_offer_filters[c.center];
         if (documented) {
+            if (!evaluate_documented) return nullptr;
             const double distance=nautical_miles(d.allocation_origin(),c.location);
             const Time clamp=schedule.arrivals[donor_id(run)].clamp;
             const auto& rules=*schedule.documented_offer_filters[c.center];
@@ -3566,8 +3567,8 @@ private:
         if (p==0 || draw(key(donor_id(run),c.center,226))>=p) return nullptr;
         return "kidney_offer_filter_bypass";
     }
-    bool bypass_offer_filter(int run,Offer& offer) {
-        const char* reason=offer_filter_bypass_reason(run,offer);
+    bool bypass_offer_filter(int run,Offer& offer,bool evaluate_documented=true) {
+        const char* reason=offer_filter_bypass_reason(run,offer,evaluate_documented);
         if (!reason) return false;
         ++allocations[run].offer_filter_bypasses;
         stage(allocations[run],offer,Status::no);
@@ -7949,7 +7950,11 @@ private:
                 continue;
             }
             if (row.status==Status::not_sent) {
-                if (!handle_single_priority_notice(index,static_cast<int>(pos)))
+                // The fitted filter draw is fixed for this match. Documented rules can
+                // change with wall time and are evaluated when the notice is attempted.
+                if (bypass_offer_filter(index,row,/*evaluate_documented=*/false))
+                    record_original_offer_event(out.initial_responses,index,row,"fixed_filter_at_priority");
+                else if (!handle_single_priority_notice(index,static_cast<int>(pos)))
                     reschedule(index,now,WaveTiming::priority);
                 if (row.status==Status::no) {
                     if (pos==a.front) ++a.front;

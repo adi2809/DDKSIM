@@ -1067,6 +1067,19 @@ def check_missing_priority_notice(binary, fixture, work, policies):
     primary = [int(row["rank"]) for row in replies if row["event"]=="primary"]
     assert primary == sorted(primary) == [1,2,3,4],primary
 
+    (schedule/"priority_missing_notice.tsv").unlink()
+    (schedule/"kidney_offer_filter_rates.tsv").write_text("".join(
+        "\t".join([str(program), *([str(int(program == 1))]*32)]) + "\n" for program in range(3)))
+    filtered = work/"fixed_priority_filter"
+    result = run(binary,schedule,policy,filtered)
+    assert result.returncode==0,result.stderr
+    events = rows(filtered/"initial_responses.csv")
+    replies = rows(filtered/"final_responses.csv")
+    bypassed, = [row for row in events if row["rank"]=="2" and row["event"]=="fixed_filter_at_priority"]
+    next_review, = [row for row in replies if row["rank"]=="3" and row["event"]=="primary"]
+    assert next_review["second"] == bypassed["second"] and int(next_review["second"])<280, replies
+    assert not any(row["rank"]=="2" and row["event"]=="notice" for row in events), events
+
 
 def check_donor_program_proceed(binary, fixture, work, policies):
     schedule = work/"donor_program_proceed_input"
