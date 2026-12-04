@@ -309,7 +309,7 @@ struct Schedule {
     std::vector<std::vector<OutreachRange>> outreach_empirical;
     std::vector<OutreachContinuation> outreach_continuation;
     struct PriorityNoticeWindow {
-        enum class Mode { wave, single, anchored };
+        enum class Mode { wave, single, anchored, missing };
         Time start_cold, end_cold, spacing;
         Mode mode;
     };
@@ -655,22 +655,21 @@ struct Schedule {
             std::string extra;
             if (input>>extra) throw std::runtime_error("Unexpected extra grouped outreach samples");
         }
-        const bool single_priority_notice=std::filesystem::exists(path/"priority_single_notice.tsv");
-        const bool advance_notice_waves=std::filesystem::exists(path/"priority_notice_window.tsv");
-        const bool anchor_notice_waves=std::filesystem::exists(path/"priority_anchored_notice.tsv");
-        if (static_cast<int>(single_priority_notice)+advance_notice_waves+anchor_notice_waves>1)
-            throw std::runtime_error("Choose one priority notice mode");
-        if (single_priority_notice || advance_notice_waves || anchor_notice_waves) {
-            auto input=read(path,single_priority_notice ? "priority_single_notice.tsv" :
-                            anchor_notice_waves ? "priority_anchored_notice.tsv" : "priority_notice_window.tsv");
-            PriorityNoticeWindow window{};
-            const Time minimum_start=anchor_notice_waves ? -continuation_window : 0;
+        using NoticeMode=PriorityNoticeWindow::Mode;
+        for (const auto& [file,mode]: {
+            std::pair{"priority_notice_window.tsv",NoticeMode::wave},
+            std::pair{"priority_single_notice.tsv",NoticeMode::single},
+            std::pair{"priority_anchored_notice.tsv",NoticeMode::anchored},
+            std::pair{"priority_missing_notice.tsv",NoticeMode::missing}}) {
+            if (!std::filesystem::exists(path/file)) continue;
+            if (priority_notice_window) throw std::runtime_error("Choose one priority notice mode");
+            auto input=read(path,file);
+            PriorityNoticeWindow window{0,0,0,mode};
+            const Time minimum_start=mode==NoticeMode::anchored ? -continuation_window : 0;
             if (!(input>>window.start_cold>>window.end_cold>>window.spacing) || !(input>>std::ws).eof() ||
                 window.start_cold<minimum_start || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
                 window.spacing<0 || window.spacing>continuation_window)
                 throw std::runtime_error("Invalid priority notice window");
-            window.mode=single_priority_notice ? PriorityNoticeWindow::Mode::single :
-                anchor_notice_waves ? PriorityNoticeWindow::Mode::anchored : PriorityNoticeWindow::Mode::wave;
             priority_notice_window=window;
         }
         outreach_sequence=std::filesystem::exists(path/"outreach_sequence.tsv");
@@ -2788,6 +2787,7 @@ struct Allocation : AllocationCounts {
     Time release_anchor = -1;
     Time last_notice_wave_at = -1;
     Time last_single_notice_at = -1, priority_notice_wake = -1;
+    int deepest_ordinary_notice = 0;
     int source_donor = -1, released_sides = 0, previous_run = -1, edition = 0;
     int typing_profile = -1;
     std::array<int,2> released_runs{-1,-1};
@@ -6980,16 +6980,19 @@ private:
 
     bool handle_single_priority_notice(int index,int position) {
         const auto& window=schedule.priority_notice_window;
-        if (!window || window->mode!=Schedule::PriorityNoticeWindow::Mode::single) return false;
+        using Mode=Schedule::PriorityNoticeWindow::Mode;
+        if (!window || (window->mode!=Mode::single && window->mode!=Mode::missing)) return false;
         auto& run=allocations[index];
         auto& row=run.ranks[position];
+        const bool missing=window->mode==Mode::missing;
         if (!run.waves || run.restored || run.source_donor>=0 || run.en_bloc || run.release_fixed ||
             run.release_at<=now || row.dual || row.combined!=CompanionOrgan::none) return false;
+        if (missing && row.rank>=run.deepest_ordinary_notice) return false;
 
         const Time clamp=schedule.arrivals[index].clamp;
         const Time previous=std::max(run.last_notice_wave_at,run.last_single_notice_at);
         const Time due=std::max({now,clamp+window->start_cold,previous+window->spacing});
-        if (due>=std::min({run.release_at,run.expiry,clamp+window->end_cold})) return true;
+        if (due>=std::min({run.release_at,run.expiry,clamp+window->end_cold})) return !missing;
         if (due>now) {
             if (run.priority_notice_wake!=due) {
                 run.priority_notice_wake=due;
@@ -7003,7 +7006,7 @@ private:
         const int center=candidate(row.listing).center;
         run.last_single_notice_at=now;
         ++run.noticed;
-        record_original_offer_event(out.initial_responses,index,row,"priority_single_notice");
+        record_original_offer_event(out.initial_responses,index,row,missing ? "priority_missing_notice" : "priority_single_notice");
         notify_rank(index,position);
         send_notice(index,center,{position});
         return true;
@@ -7181,6 +7184,9 @@ private:
         int offered=0;
         std::size_t range_end=run.ranks.size();
         auto notify_candidate=[&](std::size_t pos, int center) {
+            const auto& row=run.ranks[pos];
+            if (!early && !row.dual && row.combined==CompanionOrgan::none)
+                run.deepest_ordinary_notice=std::max(run.deepest_ordinary_notice,row.rank);
             group[center].push_back(static_cast<int>(pos));
             ++offered;
             notify_rank(index,static_cast<int>(pos));

@@ -1024,6 +1024,50 @@ def check_timed_program_clearance(binary, fixture, work, policies):
     assert not any(row["rank"] in ("1","2") and row["event"] == "primary" for row in events)
 
 
+def check_missing_priority_notice(binary, fixture, work, policies):
+    schedule = work/"missing_priority_input"
+    copytree(fixture, schedule)
+    (schedule/"listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-50\n3\t4\t-1\n")
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    decisions = schedule/"decisions.tsv"
+    decisions.write_text("".join("\t".join([*line.split()[:-2],"1",".0001"])+"\n"
+                                 for line in decisions.read_text().splitlines()))
+    policy = schedule/"policies.tsv"
+    fields = policies.read_text().split()
+    fields[9:11] = ["1000","1000"]
+    policy.write_text("\t".join(fields)+"\n")
+    (schedule/"trace_initial_responses").touch()
+    (schedule/"trace_final_responses").touch()
+    cells = list(product(range(2),range(3),range(128)))
+    (schedule/"outreach_waves.tsv").write_text("".join(f"{d}\t{phase}\t{sample}\t1\t180\n"
+                                                    for d,phase,sample in cells))
+    (schedule/"outreach_ranges.tsv").write_text("".join(f"{d}\t{phase}\t{sample}\t1\t2\t3\n"
+                                                     for d,phase,sample in cells))
+    (schedule/"outreach_positioned.tsv").write_text("".join(
+        f"{d}\t{phase}\t-1\t2\t2\t3\t1\t0\t1\t0\t1\t0\t1\t0\n"
+        if phase==0 else f"{d}\t{phase}\t-1\t1\t2\t3\t1\t0\t0\t0\t2\t0\t0\t0\n"
+        for d,phase in product(range(2),range(3))))
+    (schedule/"outreach_all_positions").touch()
+    ordinary, earlier = work/"missing_priority_control",work/"missing_priority_enabled"
+    result = run(binary,schedule,policy,ordinary)
+    assert result.returncode==0,result.stderr
+    (schedule/"priority_missing_notice.tsv").write_text("0\t500\t45\n")
+    result = run(binary,schedule,policy,earlier)
+    assert result.returncode==0,result.stderr
+    events = rows(earlier/"initial_responses.csv")
+    filled, = [row for row in events if row["event"]=="priority_missing_notice"]
+    replies = rows(earlier/"final_responses.csv")
+    refusal, = [row for row in replies if row["rank"]=="1" and row["event"]=="program_no"]
+    assert (filled["rank"],filled["second"]) == ("2",refusal["second"]), events
+    assert 160<=int(filled["second"])<280,events
+    planned = [row["second"] for row in events if row["event"]=="notice" and row["rank"]=="4"]
+    baseline = [row["second"] for row in rows(ordinary/"initial_responses.csv")
+                if row["event"]=="notice" and row["rank"]=="4"]
+    assert planned == baseline == ["280"], events
+    primary = [int(row["rank"]) for row in replies if row["event"]=="primary"]
+    assert primary == sorted(primary) == [1,2,3,4],primary
+
+
 def check_donor_program_proceed(binary, fixture, work, policies):
     schedule = work/"donor_program_proceed_input"
     copytree(fixture, schedule)
@@ -1300,6 +1344,7 @@ def main():
         check_rank_typing(binary, fixture, work, ordinary_policies)
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         check_timed_program_clearance(binary, fixture, work, ordinary_policies)
+        check_missing_priority_notice(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         check_group_after_mate_placement(binary, fixture, work, ordinary_policies)
         check_group_when_all_sides_difficult(binary, fixture, work, ordinary_policies)
