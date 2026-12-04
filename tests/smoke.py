@@ -1126,6 +1126,32 @@ def check_missing_priority_notice(binary, fixture, work, policies):
     assert next_review["second"] == bypassed["second"] and int(next_review["second"])<280, replies
     assert not any(row["rank"]=="2" and row["event"]=="notice" for row in events), events
 
+    (schedule/"kidney_offer_filter_rates.tsv").unlink()
+    (schedule/"arrivals.tsv").write_text("0\t100\t100\n")
+    candidates = schedule/"candidates.tsv"
+    profiles = [line.split() for line in candidates.read_text().splitlines()]
+    profiles[2][1], profiles[4][1] = "1", "2"
+    candidates.write_text("".join("\t".join(profile)+"\n" for profile in profiles))
+    (schedule/"outreach_positioned.tsv").write_text("".join(
+        f"{d}\t{phase}\t-1\t2\t2\t5\t1\t0\t1\t0\t1\t0\t1\t0\n"
+        for d,phase in product(range(2),range(3))))
+    (schedule/"priority_missing_notice.tsv").write_text("0\t500\t45\t2\n")
+    grouped = work/"grouped_missing_priority"
+    result = run(binary,schedule,policy,grouped)
+    assert result.returncode==0,result.stderr
+    events = rows(grouped/"initial_responses.csv")
+    head, = [row for row in events if row["event"]=="priority_missing_notice"]
+    member, = [row for row in events if row["event"]=="priority_grouped_missing_notice_member"]
+    assert (head["rank"],member["rank"]) == ("2","3"), events
+    assert head["second"] == member["second"] and 145<=int(head["second"])<280, events
+    primary = [int(row["rank"]) for row in rows(grouped/"final_responses.csv") if row["event"]=="primary"]
+    assert primary == [1,2,3,4], primary
+
+    for cap in ("0", "-1", "2147483648", "2 extra"):
+        (schedule/"priority_missing_notice.tsv").write_text(f"0\t500\t45\t{cap}\n")
+        result = run(binary,schedule,policy,work/f"invalid_notice_cap_{cap}")
+        assert result.returncode==1 and "Invalid" in result.stderr, result
+
 
 def check_wave_at_program_limit(binary, fixture, work, policies):
     schedule = work / "wave_at_program_limit"

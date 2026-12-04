@@ -320,6 +320,7 @@ struct Schedule {
         enum class Mode { wave, single, anchored, missing };
         Time start_cold, end_cold, spacing;
         Mode mode;
+        int candidate_cap=1;
     };
     std::optional<PriorityNoticeWindow> priority_notice_window;
     bool outreach_sequence = false;
@@ -689,10 +690,14 @@ struct Schedule {
             auto input=read(path,file);
             PriorityNoticeWindow window{0,0,0,mode};
             const Time minimum_start=mode==NoticeMode::anchored ? -continuation_window : 0;
-            if (!(input>>window.start_cold>>window.end_cold>>window.spacing) || !(input>>std::ws).eof() ||
+            if (!(input>>window.start_cold>>window.end_cold>>window.spacing) ||
                 window.start_cold<minimum_start || window.start_cold>=window.end_cold || window.end_cold>continuation_window ||
                 window.spacing<0 || window.spacing>continuation_window)
                 throw std::runtime_error("Invalid priority notice window");
+            if (mode==NoticeMode::missing && !(input>>std::ws).eof() &&
+                (!(input>>window.candidate_cap) || window.candidate_cap<1))
+                throw std::runtime_error("Invalid missing notice candidate cap");
+            if (!(input>>std::ws).eof()) throw std::runtime_error("Invalid priority notice window");
             priority_notice_window=window;
         }
         outreach_sequence=std::filesystem::exists(path/"outreach_sequence.tsv");
@@ -7029,6 +7034,9 @@ private:
         if (missing && row.rank>=run.deepest_ordinary_notice) return false;
 
         const Time clamp=schedule.arrivals[index].clamp;
+        const bool grouped=missing && window->candidate_cap>1;
+        // Preserve the first post-clamp wave and the next planned appointment.
+        if (grouped && (run.edition!=0 || run.last_notice_wave_at<clamp)) return false;
         const Time previous=std::max(run.last_notice_wave_at,run.last_single_notice_at);
         const Time due=std::max({now,clamp+window->start_cold,previous+window->spacing});
         if (due>=std::min({run.release_at,run.expiry,clamp+window->end_cold})) return !missing;
@@ -7047,7 +7055,23 @@ private:
         ++run.noticed;
         record_original_offer_event(out.initial_responses,index,row,missing ? "priority_missing_notice" : "priority_single_notice");
         notify_rank(index,position);
-        send_notice(index,center,{position});
+        std::vector<int> contact{position};
+        if (grouped) {
+            const auto cap=static_cast<std::size_t>(window->candidate_cap);
+            for (auto pos=static_cast<std::size_t>(position)+1;pos<run.ranks.size() && contact.size()<cap;++pos) {
+                const auto& entry=run.ranks[pos];
+                if (!entry.dual && entry.combined==CompanionOrgan::none && entry.rank>=run.deepest_ordinary_notice) break;
+                if (entry.status!=Status::not_sent || entry.dual || entry.combined!=CompanionOrgan::none ||
+                    !available(entry.listing) || person_has_primary(index,entry.listing) ||
+                    candidate(entry.listing).center!=center || !available_kidney_mask(run,entry) ||
+                    offer_filter_bypass_reason(index,entry)) continue;
+                contact.push_back(static_cast<int>(pos));
+                ++run.noticed;
+                record_original_offer_event(out.initial_responses,index,entry,"priority_grouped_missing_notice_member");
+                notify_rank(index,static_cast<int>(pos));
+            }
+        }
+        send_notice(index,center,std::move(contact));
         return true;
     }
 
