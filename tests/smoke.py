@@ -887,6 +887,24 @@ def check_ranked_batch(binary, fixture, work, policies):
     award, = rows(output/"transplants.csv")
     assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["deadline"], award
 
+    readiness = schedule/"arrival_commitment_ready.tsv"
+    confirmation = int(opened["deadline"]) + 20
+    readiness.write_text(f"0\t{confirmation}\n")
+    waited = work/"ranked_batch_wait"
+    result = run(binary,schedule,policies,waited)
+    assert result.returncode == 0, result.stderr
+    original, pending, committed = rows(waited/"ranked_batches.csv")
+    assert original == opened, original
+    assert (pending["event"],pending["second"],pending["assigned"]) == ("awaiting_confirmation",opened["deadline"],"0"), pending
+    assert (committed["second"],committed["deadline"],committed["consented"]) == (str(confirmation),opened["deadline"],"2"), committed
+    award, = rows(waited/"transplants.csv")
+    assert (award["matched_rank"],award["patient_acceptance_second"]) == ("1",str(confirmation)), award
+
+    readiness.write_text("0\t300\n")
+    expired = work/"ranked_batch_expired"
+    result = run(binary,schedule,policies,expired)
+    assert result.returncode == 0 and not rows(expired/"transplants.csv"), result.stderr
+
 
 def check_rank_program_odds(binary, fixture, work, policies):
     schedule = work/"rank_program_input"

@@ -2637,7 +2637,8 @@ struct PrimaryOffer {
 };
 struct RankedBatch {
     std::map<int,PrimaryOffer> reviews;
-    Time deadline;
+    Time deadline, settle_at;
+    bool waiting_for_confirmation=false;
 };
 enum class PrimaryOutcome { program_refused, patient_declined, program_deadline, patient_deadline,
                             candidate_unavailable, allocation_ended_before_contact, allocation_ended_after_contact,
@@ -7438,7 +7439,7 @@ private:
                     settle_rescue_wave(i);
                 break;
             case Kind::ranked_batch_settle:
-                if (a.ranked_batch) settle_ranked_batch(i);
+                if (a.ranked_batch && a.ranked_batch->settle_at==now) settle_ranked_batch(i);
                 break;
             case Kind::release:
                 if (j==a.release_token) release(i);
@@ -7896,6 +7897,12 @@ private:
         if (now>=a.expiry) return;
         if (a.combined_blocks_kidney || a.sides_waiting_for_candidate_updates)
             return trace_queue_wait(index,"allocation_paused");
+        if (a.ranked_batch && a.ranked_batch->waiting_for_confirmation) {
+            if (std::ranges::any_of(a.ranked_batch->reviews,[](const auto& entry){ return entry.second.position>=0; }))
+                return trace_queue_wait(index,"donor_confirmation");
+            settle_ranked_batch(index);
+            return;
+        }
         if (!primary_capacity(index))
             return trace_queue_wait(index,open_offer_units(a)>0 ? "primary_in_progress" : "no_open_kidney");
         if (a.out_of_sequence_review_pending && try_out_of_sequence(index))
@@ -8016,6 +8023,7 @@ private:
         if (candidates.empty()) return false;
         run.ranked_batch=std::make_unique<RankedBatch>();
         run.ranked_batch->deadline=deadline;
+        run.ranked_batch->settle_at=deadline;
         out.ranked_batches << policy.name << ',' << donor_id(index) << ',' << now << ",opened," << deadline << ','
             << run.batch_threshold.rank << ',' << run.batch_threshold.batch << ',' << run.ranks[candidates.front().first].rank << ','
             << candidates.size() << ',' << centers.size() << ",0,0\n";
@@ -8035,6 +8043,25 @@ private:
         auto& batch=*run.ranked_batch;
         int consented=0, assigned=0;
         const int first_rank=run.ranks[batch.reviews.begin()->first].rank;
+        const auto commitment_ready=schedule.arrivals[donor_id(index)].commitment_ready;
+        if (!batch.waiting_for_confirmation && commitment_ready && now<*commitment_ready) {
+            int timely_consents=0;
+            for (auto& [position,review]:batch.reviews) {
+                if (review.position<0) continue;
+                if (review.batch_consent) ++timely_consents;
+                else expire_ranked_batch_review(index,position,review);
+            }
+            if (timely_consents) {
+                batch.waiting_for_confirmation=true;
+                batch.settle_at=*commitment_ready<run.expiry ? *commitment_ready : -1;
+                out.ranked_batches << policy.name << ',' << donor_id(index) << ',' << now << ",awaiting_confirmation,"
+                    << batch.deadline << ',' << run.batch_threshold.rank << ',' << run.batch_threshold.batch << ','
+                    << first_rank << ',' << batch.reviews.size() << ",0," << timely_consents << ",0\n";
+                if (batch.settle_at>=0) add(batch.settle_at,Kind::ranked_batch_settle,index);
+                trace_queue_wait(index,"donor_confirmation");
+                return;
+            }
+        }
         std::map<int,int> awards;
         int leading_position=-1, leading_sides=0;
         for (const auto& [position,review]:batch.reviews) {
@@ -8077,15 +8104,19 @@ private:
                 }
                 continue;
             }
-            ++run.expired_primary;
-            decline(index,position,review,review.patient_reached ? PrimaryOutcome::patient_deadline :
-                PrimaryOutcome::program_deadline,"ranked_batch_deadline");
+            expire_ranked_batch_review(index,position,review);
         }
         out.ranked_batches << policy.name << ',' << donor_id(index) << ',' << now << ",settled," << batch.deadline << ','
             << run.batch_threshold.rank << ',' << run.batch_threshold.batch << ',' << first_rank << ','
             << batch.reviews.size() << ",0," << consented << ',' << assigned << '\n';
         run.ranked_batch.reset();
         advance_donor(index);
+    }
+
+    void expire_ranked_batch_review(int index,int position,PrimaryOffer& review) {
+        ++allocations[index].expired_primary;
+        decline(index,position,review,review.patient_reached ? PrimaryOutcome::patient_deadline :
+            PrimaryOutcome::program_deadline,"ranked_batch_deadline");
     }
 
     bool ready_for_primary(int index,int position,int sides) {
