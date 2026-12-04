@@ -8105,7 +8105,9 @@ private:
             << open_offer_units(run) << ',' << programs.size() << ',' << candidates.size() << ',' << unnotified << ','
             << awaiting << ',' << nonlocal << '\n';
         if (candidates.empty()) return false;
+        run.noticed+=candidates.size();
         run.program_notices+=programs.size();
+        run.centers.insert(programs.begin(),programs.end());
         run.batch_threshold.batch=limit;
         open_final_batch(index,candidates,deadline,true);
         return true;

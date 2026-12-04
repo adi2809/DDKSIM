@@ -929,6 +929,9 @@ def check_cold_final_batch(binary, fixture, work, policies):
     assert waiting["event"] == "awaiting_confirmation" and waiting["second"] == opened["deadline"], waiting
     award, = rows(output/"transplants.csv")
     assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["second"] == "150", award
+    donor, = rows(output/"donors.csv")
+    assert int(donor["candidate_notifications"]) >= int(wave["candidates"]), donor
+    assert int(donor["distinct_programs"]) >= int(wave["programs"]), donor
 
 
 def check_rank_program_odds(binary, fixture, work, policies):
