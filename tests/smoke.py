@@ -906,6 +906,31 @@ def check_ranked_batch(binary, fixture, work, policies):
     assert result.returncode == 0 and not rows(expired/"transplants.csv"), result.stderr
 
 
+def check_cold_final_batch(binary, fixture, work, policies):
+    schedule = work/"cold_final_batch_input"
+    copytree(fixture,schedule)
+    (schedule/"arrivals.tsv").write_text("0\t100\t103\n")
+    (schedule/"reply_seconds.tsv").write_text("15\t15\n"*128)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"arrival_commitment_ready.tsv").write_text("0\t150\n")
+    fields = policies.read_text().split()
+    fields[1] = "1"
+    fields[8] = "20"
+    policy = work/"cold_final_batch_policy.tsv"
+    policy.write_text("\t".join(fields)+"\n")
+    (schedule/"cold_final_batches.tsv").write_text("reference\t36\t2\t0\t0\t24\n")
+    output = work/"cold_final_batch"
+    status = run(binary,schedule,policy,output)
+    assert status.returncode == 0, status.stderr
+    wave, = rows(output/"cold_final_batches.csv")
+    assert (wave["trigger_second"],wave["second"],wave["cold_seconds"]) == ("105","105","2"), wave
+    assert int(wave["unnotified"]) > 0 and int(wave["awaiting_initial"]) > 0, wave
+    opened, waiting, settled = rows(output/"ranked_batches.csv")
+    assert waiting["event"] == "awaiting_confirmation" and waiting["second"] == opened["deadline"], waiting
+    award, = rows(output/"transplants.csv")
+    assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["second"] == "150", award
+
+
 def check_rank_program_odds(binary, fixture, work, policies):
     schedule = work/"rank_program_input"
     copytree(fixture, schedule)
@@ -1396,6 +1421,7 @@ def main():
         check_truncated_backup_rates(binary, fixture, work, ordinary_policies)
         check_early_opening(binary, fixture, work, ordinary_policies)
         check_ranked_batch(binary, fixture, work, ordinary_policies)
+        check_cold_final_batch(binary, fixture, work, ordinary_policies)
         check_opening_epts(binary, fixture, work, ordinary_policies)
         check_rank_program_odds(binary, fixture, work, ordinary_policies)
         check_original_rank_head(binary, fixture, work, ordinary_policies)

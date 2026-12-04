@@ -125,6 +125,12 @@ struct RankedBatchPolicy {
     int percentile, candidate_cap;
     Time window;
 };
+struct ColdFinalBatchPolicy {
+    double minimum_kdpi;
+    Time cold_seconds;
+    int local_only, candidate_cap;
+    Time window;
+};
 struct Scenario {
     std::string name;
     int first_centers, later_centers, wave_max, cadence, review, teams, provisional_target;
@@ -141,6 +147,7 @@ struct Scenario {
     double released_kidney_assistance_probability = 0.;
     std::optional<EarlyOpening> early_opening;
     std::optional<RankedBatchPolicy> ranked_batch;
+    std::optional<ColdFinalBatchPolicy> cold_final_batch;
 };
 
 struct BackupWithdrawals {
@@ -258,6 +265,7 @@ struct Schedule {
     std::map<int,double> center_interest_odds;
     std::map<std::string,EarlyOpening> early_opening;
     std::map<std::string,RankedBatchPolicy> ranked_batches;
+    std::map<std::string,ColdFinalBatchPolicy> cold_final_batches;
     std::vector<std::array<ProgramProxyCell,16>> program_proxy;
     int program_proxy_groups=1;
     bool program_proxy_by_rank=false;
@@ -446,6 +454,21 @@ struct Schedule {
                     throw std::runtime_error("Invalid ranked batch schedule");
             }
             if (ranked_batches.empty()) throw std::runtime_error("Missing ranked batch settings");
+        }
+        if (std::filesystem::exists(path/"cold_final_batches.tsv")) {
+            auto input=read(path,"cold_final_batches.tsv");
+            std::string name;
+            ColdFinalBatchPolicy setting{};
+            while (!(input>>std::ws).eof()) {
+                if (!(input>>name>>setting.minimum_kdpi>>setting.cold_seconds>>setting.local_only>>
+                      setting.candidate_cap>>setting.window) ||
+                    !std::isfinite(setting.minimum_kdpi) || setting.minimum_kdpi<0 || setting.minimum_kdpi>100 ||
+                    setting.cold_seconds<0 || setting.cold_seconds>max_market_days*static_cast<Time>(day) ||
+                    setting.local_only<0 || setting.local_only>1 || setting.candidate_cap<0 ||
+                    setting.window<1 || setting.window>hour || !cold_final_batches.emplace(name,setting).second)
+                    throw std::runtime_error("Invalid cold final batch schedule");
+            }
+            if (cold_final_batches.empty()) throw std::runtime_error("Missing cold final batch settings");
         }
         if (std::filesystem::exists(path/"generated_medical_urgency.tsv")) {
             auto input=read(path,"generated_medical_urgency.tsv");
@@ -2631,6 +2654,7 @@ struct PrimaryOffer {
     Time opened_at = -1, start_review_at = -1;
     int side = -1, offered_sides = 0, accepted_sides = 0;
     bool batch_consent = false;
+    bool passed_initial_interest = true;
     Time queued_at = -1, program_started_at = -1;
     int program_trace_center = -1;
     bool program_reported = false;
@@ -2796,6 +2820,8 @@ struct Allocation : AllocationCounts {
     bool finished = false, release_fixed = false, restored = false, en_bloc = false, restored_pair_hold = false;
     bool early_opening_scheduled = false;
     Time early_opening_at = -1;
+    bool cold_final_attempted = false;
+    Time cold_final_at = -1;
     bool organ_center_assisted = false, organ_center_pending = false;
     int released_assisted_sides = 0;
     MatchUpdate match_update=MatchUpdate::none;
@@ -2902,7 +2928,7 @@ struct Output {
     std::vector<Time> kidney_inventory_times;
     std::ofstream notice_progress, placed_notice_order, first_acceptance_frontier;
     std::ofstream out_of_sequence_consideration;
-    std::ofstream recovery_damage, rescue_donors, early_opening, ranked_batches;
+    std::ofstream recovery_damage, rescue_donors, early_opening, ranked_batches, cold_final_batches;
     std::ofstream medical_activity;
     std::ofstream kidney_weights;
     std::ofstream kidney_returns, waiting_transfers;
@@ -3457,15 +3483,17 @@ private:
     static bool free_for_recipient(const Allocation& a,const Offer& row,int side) {
         return !(row.refused_sides&(1<<side)) && free_for_primary(a,side);
     }
-    bool primary_capacity(int run) const {
-        const auto& a=allocations[run];
-        if (!free_for_primary(a,0) && !free_for_primary(a,1)) return false;
+    int pending_donor_primaries(int run) const {
         const auto& original=allocations[donor_id(run)];
-        if (original.ranked_batch) return false;
         int pending=pending_primaries(original);
         for (int released:original.distinct_released_matches())
             if (released>=0) pending+=pending_primaries(allocations[released]);
-        return pending<policy.max_concurrent_primary_offers;
+        return pending;
+    }
+    bool primary_capacity(int run) const {
+        const auto& a=allocations[run];
+        if (!free_for_primary(a,0) && !free_for_primary(a,1)) return false;
+        return !allocations[donor_id(run)].ranked_batch && pending_donor_primaries(run)<policy.max_concurrent_primary_offers;
     }
     bool person_has_primary_on_run(const Allocation& a,int recipient) const {
         for (const auto& primary:a.primary) {
@@ -6367,6 +6395,15 @@ private:
             run.batch_threshold.batch=std::clamp(static_cast<int>(std::lround(
                 100.*setting.multiplier*prior.unused/prior.recovered)),1,setting.candidate_cap);
         }
+        if (policy.cold_final_batch && run.cold_final_at<0 && !run.restored && run.source_donor<0 && !run.en_bloc &&
+                donor(index).kdpi>=policy.cold_final_batch->minimum_kdpi && run.list_size>0) {
+            const Time clamp=schedule.arrivals[index].clamp;
+            const Time at=std::max({now,run.ready,clamp+policy.cold_final_batch->cold_seconds});
+            if (at<run.expiry) {
+                run.cold_final_at=at;
+                add(at,Kind::advance,index);
+            }
+        }
         if (policy.early_opening && !run.early_opening_scheduled && !run.restored &&
             run.source_donor<0 && !run.en_bloc && donor(index).kdpi>=policy.early_opening->minimum_kdpi) {
             const Time clamp=schedule.arrivals[donor_id(index)].clamp;
@@ -7292,6 +7329,16 @@ private:
         return noticed_at<schedule.arrivals[index].clamp ? factor->pre_clamp : factor->post_clamp;
     }
 
+    double center_interest_factor(int center) const {
+        const auto effect=schedule.center_interest_odds.find(center);
+        return effect==schedule.center_interest_odds.end() ? 1. : effect->second;
+    }
+
+    double initial_interest_probability(int index,const Offer& offer,Time noticed_at,double center_multiplier) const {
+        const double chance=data.probability(donor(index),offer.rank,offer.distance).provisional;
+        return odds(chance,center_multiplier*allocations[index].donor_interest_odds*initial_notice_rank_factor(index,offer,noticed_at));
+    }
+
     bool shared_team_available(int center) const {
         return !schedule.shared_program_teams ||
             programs[center].teams < schedule.primary_program_teams-primary_programs[center].active;
@@ -7304,8 +7351,7 @@ private:
 
     void review(int center) {
         auto& program=programs[center];
-        auto effect=schedule.center_interest_odds.find(center);
-        double center_multiplier=effect==schedule.center_interest_odds.end() ? 1 : effect->second;
+        const double center_multiplier=center_interest_factor(center);
         while (program.teams<policy.teams && !program.queue.empty() && shared_team_available(center)) {
             auto [run,position,rescue_wave]=program.queue.front();
             program.queue.pop_front();
@@ -7355,12 +7401,10 @@ private:
                 auto& offer=a.ranks[j];
                 if (offer.status!=Status::awaiting || !registrations[offer.listing].active ||
                     std::binary_search(c.range_rows.begin(),c.range_rows.end(),j)) continue;
-                const auto& p=data.probability(donor(run),offer.rank,offer.distance);
                 auto choice=offer_key(run,offer,101);
-                const double factor=initial_notice_rank_factor(run,offer,c.noticed_at);
                 const bool ordinary=!offer.dual && offer.combined==CompanionOrgan::none;
                 const double willingness=group_interest && ordinary ? shared_interest : draw(choice);
-                offer.interest=willingness<odds(p.provisional,center_multiplier*a.donor_interest_odds*factor);
+                offer.interest=willingness<initial_interest_probability(run,offer,c.noticed_at,center_multiplier);
                 auto& cached=grouped_reply_at[offer.interest];
                 Time response=group_clock && ordinary && cached>=0 ? cached :
                     initial_response_time(c,offer.rank,offer.interest,choice+1);
@@ -7905,6 +7949,11 @@ private:
         }
         if (!primary_capacity(index))
             return trace_queue_wait(index,open_offer_units(a)>0 ? "primary_in_progress" : "no_open_kidney");
+        if (a.cold_final_at>=0 && !a.cold_final_attempted && now>=a.cold_final_at) {
+            if (pending_donor_primaries(index)) return trace_queue_wait(index,"primary_in_progress");
+            if (start_cold_final_batch(index))
+                return trace_queue_wait(index,a.ranked_batch ? "primary_in_progress" : "allocation_paused");
+        }
         if (a.out_of_sequence_review_pending && try_out_of_sequence(index))
             a.out_of_sequence_review_pending=false;
         if (a.out_of_sequence_target>=0) {
@@ -7975,13 +8024,9 @@ private:
             if (row.status!=Status::provisional) return trace_queue_wait(index,"initial_response",row.rank);
             if (row.combined==CompanionOrgan::none && waiting_to_review_remaining_kidney(index,row))
                 return trace_queue_wait(index,"remaining_kidney_review_wait",row.rank);
-            if (a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
+            if (policy.ranked_batch && a.batch_threshold.batch && row.rank>=a.batch_threshold.rank && !row.dual &&
                 row.combined==CompanionOrgan::none) {
-                if (pending_primaries(a)) return trace_queue_wait(index,"primary_in_progress");
-                const auto& original=allocations[donor_id(index)];
-                if (std::ranges::any_of(original.distinct_released_matches(),[&](int released) {
-                    return released>=0 && pending_primaries(allocations[released]);
-                })) return trace_queue_wait(index,"primary_in_progress");
+                if (pending_donor_primaries(index)) return trace_queue_wait(index,"primary_in_progress");
                 if (start_ranked_batch(index,pos))
                     return trace_queue_wait(index,now<a.ready ? "donor_information" :
                         a.ranked_batch ? "primary_in_progress" : "allocation_paused");
@@ -8006,7 +8051,7 @@ private:
         const Time deadline=std::min(now+policy.ranked_batch->window,run.expiry-1);
         if (deadline<=now) return false;
         std::vector<std::pair<int,int>> candidates;
-        std::unordered_set<int> recipients, centers;
+        std::unordered_set<int> recipients;
         for (std::size_t pos=first;pos<run.ranks.size() &&
                 std::ssize(candidates)<run.batch_threshold.batch;++pos) {
             const auto& row=run.ranks[pos];
@@ -8018,9 +8063,58 @@ private:
             if (schedule.remaining_kidney_confirmation && waiting_to_review_remaining_kidney(index,row)) break;
             if (!ready_for_primary(index,static_cast<int>(pos),mask)) return true;
             candidates.emplace_back(static_cast<int>(pos),mask);
-            centers.insert(candidate(row.listing).center);
         }
         if (candidates.empty()) return false;
+        open_final_batch(index,candidates,deadline);
+        return true;
+    }
+
+    bool start_cold_final_batch(int index) {
+        auto& run=allocations[index];
+        const auto& setting=*policy.cold_final_batch;
+        const Time deadline=std::min(now+setting.window,run.expiry-1);
+        if (deadline<=now) {
+            run.cold_final_attempted=true;
+            return false;
+        }
+        std::vector<std::pair<int,int>> candidates;
+        std::unordered_set<int> recipients, programs;
+        const int opo=donor(index).opo;
+        int unnotified=0, awaiting=0, nonlocal=0;
+        const auto limit=setting.candidate_cap ? setting.candidate_cap : static_cast<int>(run.ranks.size());
+        for (auto pos=run.front;pos<run.ranks.size() && std::ssize(candidates)<limit;++pos) {
+            const auto& row=run.ranks[pos];
+            if (!can_reach_primary(row.status) || !eligible_for_out_of_sequence(index,row)) continue;
+            const auto& recipient=candidate(row.listing);
+            const bool local=opo>=0 && recipient.opo==opo;
+            if (setting.local_only && !local) continue;
+            const int mask=available_kidney_mask(run,row);
+            if (!mask || waiting_to_review_remaining_kidney(index,row) || !recipients.insert(person(row.listing)).second)
+                continue;
+            if (!ready_for_primary(index,static_cast<int>(pos),mask)) return true;
+            candidates.emplace_back(static_cast<int>(pos),mask);
+            programs.insert(recipient.center);
+            unnotified+=row.status==Status::not_sent;
+            awaiting+=row.status==Status::awaiting;
+            nonlocal+=!local;
+        }
+        run.cold_final_attempted=true;
+        const Time clamp=schedule.arrivals[index].clamp;
+        out.cold_final_batches << policy.name << ',' << donor_id(index) << ',' << clamp+setting.cold_seconds << ','
+            << now << ',' << now-clamp << ',' << deadline << ',' << setting.local_only << ',' << setting.candidate_cap << ','
+            << open_offer_units(run) << ',' << programs.size() << ',' << candidates.size() << ',' << unnotified << ','
+            << awaiting << ',' << nonlocal << '\n';
+        if (candidates.empty()) return false;
+        run.program_notices+=programs.size();
+        run.batch_threshold.batch=limit;
+        open_final_batch(index,candidates,deadline,true);
+        return true;
+    }
+
+    void open_final_batch(int index,const std::vector<std::pair<int,int>>& candidates,Time deadline,bool cold=false) {
+        auto& run=allocations[index];
+        std::unordered_set<int> centers;
+        for (const auto& [position,mask]:candidates) centers.insert(candidate(run.ranks[position].listing).center);
         run.ranked_batch=std::make_unique<RankedBatch>();
         run.ranked_batch->deadline=deadline;
         run.ranked_batch->settle_at=deadline;
@@ -8032,10 +8126,9 @@ private:
             std::optional<double> biopsy;
             const int side=mask==3 ? (draw(offer_key(index,row,215+row.opo_selects_side))<
                 primary_left_probability(index,row,biopsy) ? 0 : 1) : (mask==2);
-            start_primary(index,position,side,mask);
+            start_primary(index,position,side,mask,cold);
         }
         add(deadline,Kind::ranked_batch_settle,index);
-        return true;
     }
 
     void settle_ranked_batch(int index) {
@@ -8235,7 +8328,7 @@ private:
         if (!prior.finished && num(prior,Slot::open)>0) add(now,Kind::advance,index);
     }
 
-    void start_primary(int index,int position,int side,int batch_sides=0) {
+    void start_primary(int index,int position,int side,int batch_sides=0,bool cold_batch=false) {
         auto& a=allocations[index];
         auto& row=a.ranks[position];
         const bool pair=paired_offer(a,row);
@@ -8275,6 +8368,10 @@ private:
         } else set_primary(a,side,position,deadline);
         auto& primary=batch_sides ? a.ranked_batch->reviews.at(position) : a.primary[side];
         primary.opened_at=now;
+        if (cold_batch && row.status!=Status::provisional) {
+            const double multiplier=center_interest_factor(candidate(row.listing).center);
+            primary.passed_initial_interest=draw(offer_key(index,row,101))<initial_interest_probability(index,row,now,multiplier);
+        }
         // Waiting for a team does not change the refusal clock assigned to the offer.
         primary.refusal_bound=schedule.primary_refusal_cap.value_or(0);
         if (a.first_acceptance_at<0 && schedule.first_primary_refusal_cap)
@@ -8334,7 +8431,8 @@ private:
         }
         a.dual_primary_calls+=row.dual;
         if (a.first_primary_at<0) a.first_primary_at=now;
-        log(index,row,batch_sides ? "ranked_batch_primary" : limit==hour ? "initial_primary" : "backup_promoted_to_primary");
+        log(index,row,cold_batch ? "cold_final_batch_primary" : batch_sides ? "ranked_batch_primary" :
+            limit==hour ? "initial_primary" : "backup_promoted_to_primary");
         mark_entrant(index,row.listing,EntrantProgress::primary);
         if (schedule.primary_review_start_delay) {
             if (!batch_sides) add(deadline,Kind::primary_deadline,index,position);
@@ -8614,6 +8712,7 @@ private:
     }
 
     bool modeled_program_call(int index,const Offer& o,const PrimaryOffer& primary,int side,Time reply_at) const {
+        if (!primary.passed_initial_interest) return false;
         const auto& a=allocations[index];
         double chance=base_program_call_probability(index,o);
         if (schedule.phase_response_age && o.response_rank_group>0)
@@ -9660,6 +9759,11 @@ std::vector<Scenario> read_scenarios(const Path& path,const Library& library,con
                 throw std::runtime_error("Ranked batches require historical nonuse rates and an ordinary ranked match");
             s.ranked_batch=batch->second;
         }
+        if (auto cold=schedule.cold_final_batches.find(s.name);cold!=schedule.cold_final_batches.end()) {
+            if (s.ranked_batch || s.early_opening || s.kidney_rescue!=KidneyRescuePolicy::native || schedule.out_of_sequence)
+                throw std::runtime_error("Cold final batches require ordinary allocation before the cold-time trigger");
+            s.cold_final_batch=cold->second;
+        }
         if (s.kidney_rescue!=KidneyRescuePolicy::native) {
             if (s.early_opening) throw std::runtime_error("Early opening requires ordinary kidney allocation");
             const bool uses_save_rates= !rescue_center_limit(s.kidney_rescue) &&
@@ -9697,6 +9801,8 @@ std::vector<Scenario> read_scenarios(const Path& path,const Library& library,con
         if (!names.contains(name)) throw std::runtime_error("Unknown early opening scenario: "+name);
     for (const auto& [name,batch]:schedule.ranked_batches)
         if (!names.contains(name)) throw std::runtime_error("Unknown ranked batch scenario: "+name);
+    for (const auto& [name,batch]:schedule.cold_final_batches)
+        if (!names.contains(name)) throw std::runtime_error("Unknown cold final batch scenario: "+name);
     return policies;
 }
 
@@ -9767,10 +9873,15 @@ int main(int argc,char** argv) {
             output.open(output.early_opening,"early_opening.csv");
             output.early_opening << "scenario,donor,second,cold_seconds,open_offer_units,programs,candidates\n";
         }
-        if (!schedule.ranked_batches.empty()) {
+        if (!schedule.ranked_batches.empty() || !schedule.cold_final_batches.empty()) {
             output.open(output.ranked_batches,"ranked_batches.csv");
             output.ranked_batches << "scenario,donor,second,event,deadline,threshold_rank,candidate_limit,first_rank,"
                                   << "candidates,programs,consented,assigned\n";
+        }
+        if (!schedule.cold_final_batches.empty()) {
+            output.open(output.cold_final_batches,"cold_final_batches.csv");
+            output.cold_final_batches << "scenario,donor,trigger_second,second,cold_seconds,deadline,local_only,candidate_cap,"
+                                      << "kidneys_open,programs,candidates,unnotified,awaiting_initial,nonlocal\n";
         }
         if (schedule.range_refusal_reach) {
             output.open(output.range_refusal_reach,"range_refusal_reach.csv");
