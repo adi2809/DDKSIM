@@ -930,7 +930,7 @@ def check_cold_final_batch(binary, fixture, work, policies):
     award, = rows(output/"transplants.csv")
     assert award["matched_rank"] == "1" and award["patient_acceptance_second"] == settled["second"] == "150", award
     donor, = rows(output/"donors.csv")
-    assert int(donor["candidate_notifications"]) >= int(wave["candidates"]), donor
+    assert int(donor["candidate_notifications"]) == int(wave["candidates"]), donor
     assert int(donor["distinct_programs"]) >= int(wave["programs"]), donor
 
 
