@@ -83,6 +83,7 @@ struct Arrival {
     std::optional<Time> information_ready{};
     std::optional<std::array<double,2>> kidney_difficulty{};
     std::optional<Location> kidney_transport_origin{};
+    std::optional<Time> commitment_ready{};
 };
 constexpr Time hepatitis_reply_window=3600;
 struct HepatitisReply { Time delay; bool accept; };
@@ -1699,15 +1700,18 @@ struct Schedule {
         for (std::size_t run=restored_count();run<arrivals.size();++run) {
             if (arrivals[run].arrival<0) throw std::runtime_error("An earlier donor requires a starting allocation state");
         }
-        if (std::filesystem::exists(path/"arrival_information_ready.tsv")) {
-            auto input=read(path,"arrival_information_ready.tsv");
+        for (const auto& [file,ready,error]: {
+            std::tuple{"arrival_information_ready.tsv",&Arrival::information_ready,"Invalid donor information-ready time"},
+            std::tuple{"arrival_commitment_ready.tsv",&Arrival::commitment_ready,"Invalid donor commitment-ready time"}}) {
+            if (!std::filesystem::exists(path/file)) continue;
+            auto input=read(path,file);
             int run;
             Time second;
             while (input>>std::ws && !input.eof()) {
                 if (!(input>>run>>second) || run<restored_count() || static_cast<std::size_t>(run)>=arrivals.size() ||
-                    second<arrivals[run].arrival || arrivals[run].information_ready)
-                    throw std::runtime_error("Invalid donor information-ready time");
-                arrivals[run].information_ready=second;
+                    second<arrivals[run].arrival || arrivals[run].*ready)
+                    throw std::runtime_error(error);
+                arrivals[run].*ready=second;
             }
         }
         donor_profiles.reserve(arrivals.size());
@@ -7490,7 +7494,7 @@ private:
                 if (int side=primary_side(a,j);side>=0) accept_patient(i,j,side);
                 break;
             case Kind::primary_deadline:
-                if (auto* review=find_primary(a,j)) {
+                if (auto* review=find_primary(a,j);review && review->deadline==now) {
                     ++a.expired_primary;
                     auto outcome=review->patient_reached ? PrimaryOutcome::patient_deadline : PrimaryOutcome::program_deadline;
                     decline(i,j,*review,outcome,"primary_deadline");
@@ -8827,8 +8831,22 @@ private:
             decline(index,j,*primary,PrimaryOutcome::patient_declined,"patient_declined");
             return;
         }
-        if (primary->offered_sides) primary->batch_consent=true;
-        else accept_patient(index,j,primary->side);
+        if (primary->offered_sides) {
+            primary->batch_consent=true;
+            return;
+        }
+        const auto ready=schedule.arrivals[donor_id(index)].commitment_ready;
+        if (ready && now<*ready && !a.restored && a.source_donor<0 && !paired_offer(a,o) &&
+                !o.out_of_sequence && o.combined==CompanionOrgan::none) {
+            // Consent has met the response deadline. The kidney remains under primary
+            // review until donor confirmation or allocation expiry.
+            primary->deadline=a.expiry;
+            record_original_offer_event(out.final_responses,index,o,"pending_confirmation");
+            log(index,o,"patient_consented_pending_confirmation");
+            if (*ready<a.expiry) add(*ready,Kind::resume_acceptance,index,j);
+            return;
+        }
+        accept_patient(index,j,primary->side);
     }
 
     void accept_patient(int index,int j,int side) {

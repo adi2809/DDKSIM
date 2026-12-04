@@ -660,6 +660,36 @@ def check_information_and_review_start(binary, fixture, work, policies):
     assert invalid.returncode == 1 and "Invalid donor information-ready time" in invalid.stderr, invalid
 
 
+def check_donor_commitment_ready(binary, fixture, work, policies):
+    schedule = work/"commitment_ready_input"
+    copytree(fixture, schedule)
+    (schedule/"arrival_supply.tsv").write_text("0\t1\n")
+    (schedule/"trace_final_responses").touch()
+    baseline = work/"commitment_baseline"
+    result = run(binary, schedule, policies, baseline)
+    assert result.returncode == 0, result.stderr
+    accepted, = [row for row in rows(baseline/"final_responses.csv") if row["event"]=="accepted"]
+
+    readiness = schedule/"arrival_commitment_ready.tsv"
+    readiness.write_text("0\t250\n")
+    waited = work/"commitment_wait"
+    result = run(binary, schedule, policies, waited)
+    assert result.returncode == 0, result.stderr
+    replies = rows(waited/"final_responses.csv")
+    consent, = [row for row in replies if row["event"]=="pending_confirmation"]
+    commitment, = [row for row in replies if row["event"]=="accepted"]
+    assert (consent["rank"],consent["second"]) == (accepted["rank"],accepted["second"]), replies
+    assert (commitment["rank"],commitment["second"]) == (accepted["rank"],"250"), replies
+
+    readiness.write_text("0\t300\n")
+    expired = work/"commitment_expired"
+    result = run(binary, schedule, policies, expired)
+    assert result.returncode == 0 and not rows(expired/"transplants.csv"), result.stderr
+    readiness.write_text("0\t99\n")
+    invalid = run(binary, schedule, policies, work/"invalid_commitment_ready")
+    assert invalid.returncode == 1 and "Invalid donor commitment-ready time" in invalid.stderr, invalid
+
+
 def check_quality_specific_clamp_odds(binary, fixture, work, policies):
     schedule = work/"clamp_quality_input"
     copytree(fixture, schedule)
@@ -1257,6 +1287,7 @@ def main():
         check_primary_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_program_teams(binary, fixture, work, ordinary_policies)
         check_information_and_review_start(binary, fixture, work, ordinary_policies)
+        check_donor_commitment_ready(binary, fixture, work, ordinary_policies)
         check_quality_specific_clamp_odds(binary, fixture, work, ordinary_policies)
         check_primary_refusal_delays(binary, fixture, work, ordinary_policies)
         check_queued_refusal_phase(binary, fixture, work, ordinary_policies)
