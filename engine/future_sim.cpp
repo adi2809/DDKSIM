@@ -7217,11 +7217,14 @@ private:
                     continue;
                 }
                 int center=candidate(entry.listing).center;
-                if (group.size()==static_cast<std::size_t>(budget) && !group.contains(center)) break;
-                if (bypass_offer_filter(index,entry)) {
+                const bool can_contact_program=group.size()<static_cast<std::size_t>(budget) || group.contains(center);
+                // A fixed bypass uses no program slot. Check documented
+                // rules only when this wave can contact the program.
+                if (bypass_offer_filter(index,entry,can_contact_program)) {
                     ++run.cursor;
                     continue;
                 }
+                if (!can_contact_program) break;
                 if (!offered && rank_span) range_end=std::min(range_end,run.cursor+rank_span);
                 notify_candidate(run.cursor++,center);
             }

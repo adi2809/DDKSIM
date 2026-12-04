@@ -1081,6 +1081,33 @@ def check_missing_priority_notice(binary, fixture, work, policies):
     assert not any(row["rank"]=="2" and row["event"]=="notice" for row in events), events
 
 
+def check_wave_at_program_limit(binary, fixture, work, policies):
+    schedule = work / "wave_at_program_limit"
+    copytree(fixture, schedule)
+    (schedule / "listings.tsv").write_text("0\t0\t-12000\n1\t1\t-5000\n2\t2\t-50\n")
+    (schedule / "arrivals.tsv").write_text("0\t100\t100\n")
+    (schedule / "arrival_supply.tsv").write_text("0\t1\n")
+    candidates = schedule / "candidates.tsv"
+    profiles = [line.split() for line in candidates.read_text().splitlines()]
+    profiles[2][1] = profiles[0][1]
+    candidates.write_text("".join("\t".join(row) + "\n" for row in profiles))
+    (schedule / "outreach_waves.tsv").write_text("".join(
+        f"{dcd}\t{phase}\t{sample}\t1\t180\n"
+        for dcd, phase, sample in product(range(2), range(3), range(128))))
+    (schedule / "kidney_offer_filter_rates.tsv").write_text("".join(
+        "\t".join([str(program), *([str(int(program == 1))] * 32)]) + "\n"
+        for program in range(1 + max(int(row[1]) for row in profiles))))
+    (schedule / "trace_initial_responses").touch()
+    output = work / "wave_at_program_limit_output"
+    result = run(binary, schedule, policies, output)
+    assert result.returncode == 0, result.stderr
+    notices = [(row["rank"], row["second"]) for row in rows(output / "initial_responses.csv")
+               if row["event"] == "notice"]
+    assert notices == [("1", "100"), ("3", "100")], notices
+    donor, = rows(output / "donors.csv")
+    assert donor["program_notices"] == "1", donor
+
+
 def check_donor_program_proceed(binary, fixture, work, policies):
     schedule = work/"donor_program_proceed_input"
     copytree(fixture, schedule)
@@ -1358,6 +1385,7 @@ def main():
         check_reused_program_refusal_screen(binary, fixture, work, ordinary_policies)
         check_timed_program_clearance(binary, fixture, work, ordinary_policies)
         check_missing_priority_notice(binary, fixture, work, ordinary_policies)
+        check_wave_at_program_limit(binary, fixture, work, ordinary_policies)
         check_donor_program_proceed(binary, fixture, work, ordinary_policies)
         check_group_after_mate_placement(binary, fixture, work, ordinary_policies)
         check_group_when_all_sides_difficult(binary, fixture, work, ordinary_policies)
